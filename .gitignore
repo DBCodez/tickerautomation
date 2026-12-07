@@ -10,6 +10,8 @@ live_diagnostics.md
 live_diagnostics.md.tmp*
 automation_events.log*
 crash.log
+thumbnail_ledger.json
+thumbnail_ledger.json.tmp*
 *.lnk
 
 # Local AI Council Instructions & State (Kept private on local machine)

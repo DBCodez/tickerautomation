@@ -1,26 +1,23 @@
 """
-Trade-Ideas <-> Thinkorswim, Bookmap & DilutionTracker Deep-Dive Utility (v3.0)
+Trade-Ideas <-> Thinkorswim, Bookmap & DilutionTracker Deep-Dive Utility (v3.1)
 ===============================================================================
 A lightweight, always-on-top dark-mode Windows utility (`339x109` collapsed bar) that:
 1. Exposes a native Win32 `"Edit"` control targetable by Trade-Ideas External Linking
    AND directly editable by hand (`TI LINK:`).
 2. Silently stages tickers on single-click or manual typing (`Staged: XXXX`) without
    Windows system beeps (`ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL`). Right-clicking
-   `Staged: XXXX` opens the 10-ticker Recent History menu for 1-click re-launch.
-3. Zero-Click TOS Thumbnail Hover Deep-Dive (`Alt+Q` / Macro Keys `F13`–`F24`):
+   `Staged: XXXX` opens the 10-ticker Recent History menu + Morning Prep Watchlist/Clear.
+3. Zero-Click TOS Thumbnail Hover Deep-Dive (`Alt+Q` / Macro Keys `F13`–`F24`) &
+   Hover/Focus-Smart Bookmap Only (`Alt+W`, rebindable in `⚙`):
    - Resolves hovered Thinkorswim Flexible Grid tiles or detached charts with ZERO
      clicks and ZERO keystrokes sent to Thinkorswim.
-4. Move to Main TOS (`Alt+M` / Macro Keys `F13`–`F24`):
-   - Promotes a hovered thumbnail (or staged ticker when outside grids) onto
-     calibrated `Main@thinkorswim` (ding-free, zero `Ctrl+<letter>`), optionally
-     chained with Bookmap or Full Deep-Dive.
-5. Reverse Thinkorswim -> Deep-Dive Grab (`📥 TOS` or `Alt+G`):
-   - Zero-click grid resolution on Flexible Grids + 2-Pass live-trading-safe pull.
-6. Pure-Win32 `RegisterHotKey` 7-Slot Matrix (`F13`–`F24` + modifier combos), `0xE8`
-   `MenuMaskKey` (never `VK_MENU`), latest-wins job queue, DT wrong-tab guard,
-   off-lock async clipboard finalizer (`Win+V` clean), event-driven Bookmap waits,
-   detached `⚙` settings window, Hold-Still `🎯` picker, optional Webull Desktop
-   integration (100% disabled by default), and scrubbed `🔍 Copy Diagnostics`.
+4. Passive 8-Thumbnail Ledger + Morning Prep (`Daily` Watchlist Sync & `'0'` Clear):
+   - Passively tracks all equity tickers opened/overwritten in thumbnail slots via
+     `GetWindowTextW`, syncs pending tickers into calibrated Red-1 `Daily` Watchlist
+     with `Ctrl+Insert` cell verification, and clears all thumbnail tiles to `'0'`.
+5. Move to Main TOS (`Alt+M`), Reverse TOS Grab (`📥 TOS` / `Alt+G`), Pure-Win32
+   `RegisterHotKey` Matrix, detached `⚙` settings window, Hold-Still `🎯` picker,
+   optional Webull Desktop integration (disabled by default), and scrubbed logs.
 """
 
 from __future__ import annotations
@@ -80,6 +77,7 @@ from deepdive_engine import (
     enable_per_monitor_dpi_awareness,
     per_monitor_dpi_context,
     get_window_dpi,
+    get_visible_frame_rect,
     apply_dark_titlebar,
     get_monitor_work_area,
     get_monitor_work_area_for_hwnd,
@@ -117,10 +115,12 @@ from deepdive_engine import (
     wait_for_stable_foreground,
     wait_for_input_settled,
     FocusLostError,
+    TosForegroundError,
     send_ctrl_vk_guarded,
     send_ctrl_key_guarded,
     send_enter_reliable,
     send_escape_reliable,
+    is_user_escape_pressed,
     click_screen_point_safe,
     flash_highlight_box,
     read_clipboard_unicode,
@@ -133,6 +133,11 @@ from deepdive_engine import (
     extract_tos_title_slots,
     extract_tos_title_tickers,
     TosGridCacheAndTracker,
+    ClearThumbnailsResult,
+    WatchlistSyncResult,
+    find_tos_thumbnail_grid_window,
+    clear_tos_thumbnail_slots,
+    append_tickers_to_tos_watchlist,
     grab_tos_2pass,
     explain_hotkey_rejection,
     parse_win32_hotkey,
@@ -143,8 +148,8 @@ from deepdive_engine import (
 )
 
 
-APP_VERSION = "3.0.1"
-CONFIG_SCHEMA_VERSION = 3
+APP_VERSION = "3.1.9"
+CONFIG_SCHEMA_VERSION = 4
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(SCRIPT_DIR, "config.json")
@@ -152,6 +157,7 @@ ERROR_LOG_PATH = os.path.join(SCRIPT_DIR, "error.log")
 LIVE_DIAGNOSTICS_PATH = os.path.join(SCRIPT_DIR, "live_diagnostics.md")
 AUTOMATION_EVENTS_LOG_PATH = os.path.join(SCRIPT_DIR, "automation_events.log")
 CRASH_LOG_PATH = os.path.join(SCRIPT_DIR, "crash.log")
+THUMBNAIL_LEDGER_PATH = os.path.join(SCRIPT_DIR, "thumbnail_ledger.json")
 SIDECAR_PS1_PATH = os.path.join(SCRIPT_DIR, "uia_ocr_bridge.ps1")
 _CRASH_LOG_FH = None
 
@@ -208,7 +214,7 @@ DEFAULT_CONFIG = {
     "promote_tos_hotkey": "<alt>+m",
     "promote_tos_mode": "main_only",
     "tos_grab_hotkey": "<alt>+g",
-    "bm_only_hotkey": "",
+    "bm_only_hotkey": "<alt>+w",
     "dt_only_hotkey": "",
     "tos_symbol_rel_x": 0,
     "tos_symbol_rel_y": 0,
@@ -216,6 +222,18 @@ DEFAULT_CONFIG = {
     "tos_window_rect": None,
     "tos_window_maximized": None,
     "tos_window_dpi": 0,
+    "thumbnail_grid_slots": 8,
+    "tos_thumb_box_dx": 0,
+    "tos_thumb_box_dy": 0,
+    "tos_thumb_window_dpi": 0,
+    "tos_thumb_window_rect": None,
+    "tos_watchlist_rel_x": 0,
+    "tos_watchlist_rel_y": 0,
+    "tos_watchlist_name": "Daily",
+    "tos_watchlist_window_title": "",
+    "tos_watchlist_window_rect": None,
+    "tos_watchlist_window_maximized": None,
+    "tos_watchlist_window_dpi": 0,
     "ti_settle_guard_ms": 400,
     "bookmap_window_title": "Bookmap",
     "bookmap_focus_delay_ms": 220,
@@ -228,6 +246,7 @@ DEFAULT_CONFIG = {
     "bookmap_subscribe_rel_x": 0,
     "bookmap_subscribe_rel_y": 0,
     "step_transition_delay_ms": 250,
+    "bookmap_post_subscribe_settle_cap_ms": 750,
     "browser_executables": [
         "firefox.exe",
         "chrome.exe",
@@ -389,6 +408,205 @@ class CursorCoachOverlay:
 
 
 # ==============================================================================
+# PASSIVE 8-THUMBNAIL LEDGER (ZERO INPUT / ZERO FOCUS PERSISTENCE)
+# ==============================================================================
+class ThumbnailLedger:
+    """
+    Passively records every equity symbol placed into or overwriting any TOS
+    thumbnail grid slot across the trading day (`thumbnail_ledger.json`).
+    Never loses pending tickers across midnight rollover and ignores MTF duplicates.
+    """
+
+    def __init__(self, path: str | None = None) -> None:
+        self._lock = threading.Lock()
+        self._path = path if path is not None else THUMBNAIL_LEDGER_PATH
+        self._pending_tickers: list[str] = []
+        self._synced_today: list[str] = []
+        self._watchlist_synced_today: set[str] = set()
+        self._last_date: str = self._today_str()
+        self._prev_slots: list[str] = []
+        self._history_by_date: dict[str, list[str]] = {}
+        self._load_locked()
+
+    @staticmethod
+    def _today_str() -> str:
+        return time.strftime("%Y-%m-%d")
+
+    def _load_locked(self) -> None:
+        today = self._today_str()
+        if not self._path or not os.path.isfile(self._path):
+            return
+        try:
+            with open(self._path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return
+            self._last_date = str(data.get("last_date") or today)
+            for s in data.get("pending_tickers") or []:
+                sym = parse_valid_ticker(str(s))
+                if sym and sym not in self._pending_tickers:
+                    self._pending_tickers.append(sym)
+            if self._last_date == today:
+                for s in data.get("synced_today") or []:
+                    sym = parse_valid_ticker(str(s))
+                    if sym and sym not in self._synced_today:
+                        self._synced_today.append(sym)
+                self._watchlist_synced_today = set(self._synced_today)
+                self._prev_slots = [parse_valid_ticker(str(s)) or "" for s in (data.get("last_grid_slots") or [])]
+            else:
+                self._synced_today = []
+                self._watchlist_synced_today = set()
+                self._last_date = today
+                self._prev_slots = []
+            raw_hist = data.get("history_by_date") or {}
+            if isinstance(raw_hist, dict):
+                for dt, items in sorted(raw_hist.items())[-14:]:
+                    if isinstance(items, list):
+                        clean_h = []
+                        for s in items:
+                            sym = parse_valid_ticker(str(s))
+                            if sym and sym not in clean_h:
+                                clean_h.append(sym)
+                        if clean_h:
+                            self._history_by_date[str(dt)] = clean_h
+        except Exception:
+            pass
+
+    def _rollover_date_locked(self, today: str) -> bool:
+        if self._last_date == today:
+            return False
+        self._last_date = today
+        self._synced_today = []
+        self._watchlist_synced_today = set()
+        return True
+
+    def _save_locked(self) -> None:
+        if not self._path:
+            return
+        parent = os.path.dirname(os.path.abspath(self._path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        for old_dt in sorted(self._history_by_date.keys())[:-14]:
+            self._history_by_date.pop(old_dt, None)
+        payload = {
+            "last_date": self._last_date,
+            "pending_tickers": list(self._pending_tickers),
+            "synced_today": list(self._synced_today),
+            "last_grid_slots": list(self._prev_slots),
+            "history_by_date": {k: list(v) for k, v in sorted(self._history_by_date.items())[-14:]},
+        }
+        tmp_path = f"{self._path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+                f.flush()
+            os.replace(tmp_path, self._path)
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except Exception:
+                pass
+
+    def _append_hist_locked(self, today: str, sym: str) -> bool:
+        day_list = self._history_by_date.setdefault(today, [])
+        if sym not in day_list:
+            day_list.append(sym)
+            return True
+        return False
+
+    def observe_slots(self, slots: list[str], *, is_startup: bool = False) -> list[str]:
+        """Updates ledger from positional grid slots (`['NVDA', '', 'SVRE', ...]`). Returns newly queued tickers."""
+        if not slots:
+            return []
+        norm_slots = [parse_valid_ticker(s) or "" for s in slots]
+        today = self._today_str()
+        with self._lock:
+            dirty = self._rollover_date_locked(today)
+            prev = list(self._prev_slots)
+            added_now: list[str] = []
+
+            if is_startup or not prev or len(prev) != len(norm_slots):
+                for sym in norm_slots:
+                    if not sym:
+                        continue
+                    if self._append_hist_locked(today, sym):
+                        dirty = True
+                    if sym not in self._pending_tickers:
+                        if (not is_startup) or (sym not in self._synced_today):
+                            self._pending_tickers.append(sym)
+                            added_now.append(sym)
+                            dirty = True
+
+            for idx, new_sym in enumerate(norm_slots):
+                old_sym = prev[idx] if idx < len(prev) else ""
+                if new_sym and new_sym != old_sym:
+                    if self._append_hist_locked(today, new_sym):
+                        dirty = True
+                    if new_sym in self._synced_today:
+                        self._synced_today.remove(new_sym)
+                        dirty = True
+                    self._watchlist_synced_today.discard(new_sym)
+                    if new_sym not in self._pending_tickers:
+                        self._pending_tickers.append(new_sym)
+                        added_now.append(new_sym)
+                        dirty = True
+
+            if norm_slots != prev:
+                self._prev_slots = norm_slots
+                dirty = True
+            if dirty:
+                self._save_locked()
+            return added_now
+
+    def mark_synced(self, ticker: str) -> None:
+        sym = parse_valid_ticker(ticker)
+        if not sym:
+            return
+        today = self._today_str()
+        with self._lock:
+            self._rollover_date_locked(today)
+            dirty = False
+            if sym in self._pending_tickers:
+                self._pending_tickers.remove(sym)
+                dirty = True
+            if sym not in self._synced_today:
+                self._synced_today.append(sym)
+                dirty = True
+            self._watchlist_synced_today.add(sym)
+            if self._append_hist_locked(today, sym):
+                dirty = True
+            if dirty:
+                self._save_locked()
+
+    def mark_all_reviewed(self) -> int:
+        today = self._today_str()
+        with self._lock:
+            self._rollover_date_locked(today)
+            cnt = len(self._pending_tickers)
+            if not cnt:
+                return 0
+            for sym in self._pending_tickers:
+                if sym not in self._synced_today:
+                    self._synced_today.append(sym)
+                self._append_hist_locked(today, sym)
+            self._pending_tickers.clear()
+            self._save_locked()
+            return cnt
+
+    def get_pending(self) -> list[str]:
+        with self._lock:
+            return list(self._pending_tickers)
+
+    def filter_not_watchlist_synced_today(self, tickers: list[str]) -> list[str]:
+        today = self._today_str()
+        with self._lock:
+            self._rollover_date_locked(today)
+            synced_set = set(self._watchlist_synced_today)
+        return [s for s in tickers if s and s not in synced_set]
+
+
+# ==============================================================================
 # MAIN APPLICATION CLASS
 # ==============================================================================
 class TickerAutomationApp:
@@ -454,9 +672,12 @@ class TickerAutomationApp:
         self.edit_hwnd: int = 0
         self._edit_font: int = 0
 
-        # TOS Grid Tracker & Lazy UIA/OCR Sidecar
+        # TOS Grid Tracker, Passive Thumbnail Ledger & Lazy UIA/OCR Sidecar
         self.grid_tracker = TosGridCacheAndTracker()
+        self.thumb_ledger = ThumbnailLedger(THUMBNAIL_LEDGER_PATH)
         self.sidecar = UiaOcrSidecar(SIDECAR_PS1_PATH)
+        self._morning_cancel_evt = threading.Event()
+        self._morning_prep_active: bool = False
 
         # Detached settings window & interactive Bind / Hold-Still Picker states
         self._settings_win: tk.Toplevel | None = None
@@ -490,6 +711,9 @@ class TickerAutomationApp:
         except Exception:
             pass
 
+        self._entry_poll_after_id: str | None = None
+        self._warmup_after_id: str | None = None
+        self._diag_init_after_id: str | None = None
         self._setup_window()
         self._build_gui()
         self._create_win32_entry()
@@ -497,10 +721,14 @@ class TickerAutomationApp:
         self.hotkeys = HotkeyManager(snapshot_fn=self._capture_press_snapshot)
         self._register_all_hotkeys()
         self._schedule_entry_poll()
-        self.root.after(1100, self._schedule_background_grid_warmup)
+        self._warmup_after_id = self.root.after(1100, self._schedule_background_grid_warmup)
+        self._thumb_ledger_thread = threading.Thread(
+            target=self._thumbnail_ledger_loop, daemon=True, name="ThumbLedgerWatcher"
+        )
+        self._thumb_ledger_thread.start()
         record_trace(f"APP_START v{APP_VERSION} dpi={self.dpi_mode}")
         self._request_live_diagnostics_refresh()
-        self.root.after(2600, self._request_live_diagnostics_refresh)
+        self._diag_init_after_id = self.root.after(2600, self._request_live_diagnostics_refresh)
 
     # --------------------------------------------------------------------------
     # Configuration Persistence
@@ -522,6 +750,14 @@ class TickerAutomationApp:
         cfg["tos_symbol_rel_x"] = _safe_int(cfg.get("tos_symbol_rel_x"), 0, -10000, 30000)
         cfg["tos_symbol_rel_y"] = _safe_int(cfg.get("tos_symbol_rel_y"), 0, -10000, 30000)
         cfg["tos_window_dpi"] = _safe_int(cfg.get("tos_window_dpi"), 0, 0, 960)
+        cfg["thumbnail_grid_slots"] = _safe_int(cfg.get("thumbnail_grid_slots"), 8, 2, 16)
+        cfg["tos_thumb_box_dx"] = _safe_int(cfg.get("tos_thumb_box_dx"), 0, -10000, 10000)
+        cfg["tos_thumb_box_dy"] = _safe_int(cfg.get("tos_thumb_box_dy"), 0, -10000, 10000)
+        cfg["tos_thumb_window_dpi"] = _safe_int(cfg.get("tos_thumb_window_dpi"), 0, 0, 960)
+        cfg["tos_watchlist_rel_x"] = _safe_int(cfg.get("tos_watchlist_rel_x"), 0, -10000, 30000)
+        cfg["tos_watchlist_rel_y"] = _safe_int(cfg.get("tos_watchlist_rel_y"), 0, -10000, 30000)
+        cfg["tos_watchlist_window_dpi"] = _safe_int(cfg.get("tos_watchlist_window_dpi"), 0, 0, 960)
+        cfg["tos_watchlist_name"] = str(cfg.get("tos_watchlist_name") or "Daily").strip() or "Daily"
         cfg["ti_settle_guard_ms"] = _safe_int(cfg.get("ti_settle_guard_ms"), 400, 0, 5000)
         cfg["bookmap_focus_delay_ms"] = _safe_int(cfg.get("bookmap_focus_delay_ms"), 220, 50, 5000)
         cfg["bookmap_dialog_delay_ms"] = _safe_int(cfg.get("bookmap_dialog_delay_ms"), 280, 50, 5000)
@@ -548,6 +784,9 @@ class TickerAutomationApp:
         cfg["webull_symbol_rel_y"] = _safe_int(cfg.get("webull_symbol_rel_y"), 0, -10000, 30000)
         cfg["webull_focus_settle_ms"] = _safe_int(cfg.get("webull_focus_settle_ms"), 85, 20, 2000)
         cfg["webull_dropdown_delay_ms"] = _safe_int(cfg.get("webull_dropdown_delay_ms"), 260, 40, 2000)
+
+        if loaded_schema < 4 and not str(cfg.get("bm_only_hotkey") or "").strip():
+            cfg["bm_only_hotkey"] = DEFAULT_CONFIG["bm_only_hotkey"]
 
         if loaded_schema < CONFIG_SCHEMA_VERSION:
             cfg["config_schema_version"] = CONFIG_SCHEMA_VERSION
@@ -680,7 +919,7 @@ class TickerAutomationApp:
         self.status_var = tk.StringVar(value=f"v{APP_VERSION} Ready • TI / TOS")
         self.status_bar = tk.Label(
             bottom_row, textvariable=self.status_var, font=("Segoe UI", 8),
-            fg=THEME["fg_secondary"], bg=THEME["bg_main"], anchor="w", width=13,
+            fg=THEME["fg_secondary"], bg=THEME["bg_main"], anchor="w", width=10,
         )
         self.status_bar.pack(side="left", fill="x", expand=True)
 
@@ -710,6 +949,15 @@ class TickerAutomationApp:
             command=lambda: self._enqueue_action("tos_grab", "TOS Button"),
         )
         self.tos_grab_btn.pack(side="right", padx=(4, 0))
+
+        self.morning_prep_btn = tk.Button(
+            bottom_row, text="🌅", font=("Segoe UI", 8),
+            bg=THEME["bg_button"], fg=THEME["fg_primary"],
+            activebackground=THEME["bg_button_hover"], activeforeground=THEME["fg_primary"],
+            relief="flat", padx=4, pady=1, cursor="hand2",
+            command=self._show_morning_prep_menu,
+        )
+        self.morning_prep_btn.pack(side="right", padx=(3, 0))
 
         self.root.bind("<KeyPress>", self._on_root_keypress)
 
@@ -795,8 +1043,86 @@ class TickerAutomationApp:
             menu.add_separator()
             menu.add_command(label="🧹 Clear Recent", command=self._clear_recent_tickers)
 
+        self._snapshot_thumbnail_ledger_once(is_startup=False)
+        pending_th = self.thumb_ledger.get_pending()
+        menu.add_separator()
+        self._add_morning_prep_menu_items(menu, pending_th, include_ledger_sub=True, include_calibrate=False)
+
         try:
             menu.tk_popup(int(event.x_root), int(event.y_root))
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
+
+    def _add_morning_prep_menu_items(
+        self,
+        menu: tk.Menu,
+        pending_th: list[str],
+        *,
+        include_ledger_sub: bool = True,
+        include_calibrate: bool = False,
+    ) -> None:
+        n_pend = len(pending_th)
+        n_slots = _safe_int(self.config.get("thumbnail_grid_slots"), 8, 2, 16)
+        wl_name = str(self.config.get("tos_watchlist_name") or "Daily").strip() or "Daily"
+        menu.add_command(
+            label=f"🌅 Morning Prep: Sync ({n_pend}) → {wl_name} & Clear {n_slots} Tiles…",
+            command=lambda: self._confirm_and_run_morning_prep(sync_watchlist=True, clear_thumbs=True),
+        )
+        menu.add_command(
+            label=f"📥 Sync Pending ({n_pend}) → {wl_name} Watchlist…",
+            command=lambda: self._confirm_and_run_morning_prep(sync_watchlist=True, clear_thumbs=False),
+        )
+        menu.add_command(
+            label=f"🧹 Clear All {n_slots} Thumbnails (0 + Enter)…",
+            command=lambda: self._confirm_and_run_morning_prep(sync_watchlist=False, clear_thumbs=True),
+        )
+        menu.add_command(
+            label=f"📋 Copy Pending Tickers ({n_pend})",
+            state="normal" if n_pend > 0 else "disabled",
+            command=self._copy_pending_tickers,
+        )
+        if include_ledger_sub:
+            sub_pend = tk.Menu(
+                menu, tearoff=0, bg=THEME["bg_card"], fg=THEME["fg_primary"],
+                activebackground=THEME["bg_button_hover"], activeforeground=THEME["fg_primary"],
+                disabledforeground=THEME["fg_secondary"], font=("Consolas", 9),
+            )
+            if not pending_th:
+                sub_pend.add_command(label="No pending thumbnail tickers", state="disabled")
+            else:
+                for sym in pending_th[:25]:
+                    sub_pend.add_command(
+                        label=f"📌 Stage {sym}",
+                        command=lambda s=sym: self._stage_ticker_atomic(s, f"Staged {s} • Ready"),
+                    )
+                if len(pending_th) > 25:
+                    sub_pend.add_command(label=f"… +{len(pending_th) - 25} more", state="disabled")
+                sub_pend.add_separator()
+                sub_pend.add_command(label="✓ Mark All Reviewed (Clear Pending)", command=self._mark_all_pending_reviewed)
+            menu.add_cascade(label=f"🗂 Pending Ledger ({n_pend})", menu=sub_pend)
+        if include_calibrate:
+            menu.add_separator()
+            menu.add_command(label="⚙ Calibrate Thumb #1 / Watchlist…", command=self._open_or_focus_settings)
+
+    def _show_morning_prep_menu(self, event=None) -> None:
+        self._snapshot_thumbnail_ledger_once(is_startup=False)
+        pending_th = self.thumb_ledger.get_pending()
+        menu = tk.Menu(
+            self.root, tearoff=0, bg=THEME["bg_card"], fg=THEME["fg_primary"],
+            activebackground=THEME["bg_button_hover"], activeforeground=THEME["fg_primary"],
+            disabledforeground=THEME["fg_secondary"], font=("Segoe UI", 9),
+        )
+        self._add_morning_prep_menu_items(menu, pending_th, include_ledger_sub=True, include_calibrate=True)
+        try:
+            if event is not None and hasattr(event, "x_root"):
+                px, py = int(event.x_root), int(event.y_root)
+            else:
+                px = int(self.morning_prep_btn.winfo_rootx())
+                py = int(self.morning_prep_btn.winfo_rooty() + self.morning_prep_btn.winfo_height())
+            menu.tk_popup(px, py)
         finally:
             try:
                 menu.grab_release()
@@ -813,9 +1139,201 @@ class TickerAutomationApp:
         self._stage_ticker_atomic(sym, f"Staged {sym} • Running...")
         self._enqueue_action(action, f"Recent ({sym})", explicit_ticker=sym)
 
+    def _snapshot_thumbnail_ledger_once(self, *, is_startup: bool = False) -> tuple[list[str], list[str]]:
+        try:
+            win, slots, raw_slots, _ = find_tos_thumbnail_grid_window(self.config)
+            if win is None:
+                return [], []
+            added = self.thumb_ledger.observe_slots(slots, is_startup=is_startup)
+            if added:
+                record_trace(
+                    f"THUMB_LEDGER_ADDED {added} pending={len(self.thumb_ledger.get_pending())}"
+                    + (" (startup)" if is_startup else "")
+                )
+                self._request_live_diagnostics_refresh()
+            return slots, raw_slots
+        except Exception:
+            return [], []
+
+    def _thumbnail_ledger_loop(self) -> None:
+        is_first = True
+        while not self._closing:
+            self._snapshot_thumbnail_ledger_once(is_startup=is_first)
+            is_first = False
+            for _ in range(13):
+                if self._closing:
+                    return
+                time.sleep(0.05)
+
+    def _copy_pending_tickers(self) -> None:
+        self._snapshot_thumbnail_ledger_once(is_startup=False)
+        pending = self.thumb_ledger.get_pending()
+        if not pending:
+            self.set_status("No pending thumbnail tickers ✓", THEME["fg_secondary"])
+            return
+        text = ", ".join(pending)
+        ok, _ = write_clipboard_unicode(text, exclude_from_history=True)
+        if ok:
+            self.set_status(f"Copied {len(pending)} pending ticker(s) ✓", THEME["fg_success"])
+        else:
+            self.set_status("Could not open clipboard", THEME["fg_error"])
+
+    def _mark_all_pending_reviewed(self) -> None:
+        n = self.thumb_ledger.mark_all_reviewed()
+        record_trace(f"THUMB_LEDGER_REVIEWED_ALL count={n}")
+        self._request_live_diagnostics_refresh()
+        self.set_status(f"Marked {n} pending ticker(s) reviewed ✓", THEME["fg_success"])
+
+    def _dialog_parent(self) -> tk.Misc:
+        if self._settings_win is not None and self._settings_win.winfo_exists():
+            return self._settings_win
+        return self.root
+
+    def _format_morning_cal_summary(self) -> str:
+        dx = _safe_int(self.config.get("tos_thumb_box_dx"), 0, -10000, 10000)
+        dy = _safe_int(self.config.get("tos_thumb_box_dy"), 0, -10000, 10000)
+        wlx = _safe_int(self.config.get("tos_watchlist_rel_x"), 0, -10000, 30000)
+        wly = _safe_int(self.config.get("tos_watchlist_rel_y"), 0, -10000, 30000)
+        th_st = f"Thumb #1 ✓ ({dx},{dy})" if dx >= 1 else "Thumb #1 ⚠ Pick in ⚙"
+        wl_st = f"Watchlist ✓ ({wlx},{wly})" if (wlx > 0 and wly > 0) else "Watchlist ⚠ Pick in ⚙"
+        return f"{th_st}  •  {wl_st}"
+
+    def _refresh_morning_cal_label(self) -> None:
+        if hasattr(self, "var_morning_cal_lbl"):
+            try:
+                self.var_morning_cal_lbl.set(self._format_morning_cal_summary())
+            except Exception:
+                pass
+
+    def _confirm_and_run_morning_prep(self, *, sync_watchlist: bool, clear_thumbs: bool) -> None:
+        slots, raw_slots = self._snapshot_thumbnail_ledger_once(is_startup=False)
+        pending = self.thumb_ledger.get_pending()
+        active_grid = [s for s in slots if s]
+        unsynced_grid = self.thumb_ledger.filter_not_watchlist_synced_today(active_grid)
+        sync_targets = list(dict.fromkeys(pending + unsynced_grid))
+        extra_grid_only = [s for s in unsynced_grid if s not in pending]
+        wl_name = str(self.config.get("tos_watchlist_name") or "Daily").strip() or "Daily"
+        wl_x = _safe_int(self.config.get("tos_watchlist_rel_x"), 0, -10000, 30000)
+        wl_y = _safe_int(self.config.get("tos_watchlist_rel_y"), 0, -10000, 30000)
+        th_dx = _safe_int(self.config.get("tos_thumb_box_dx"), 0, -10000, 10000)
+        th_dy = _safe_int(self.config.get("tos_thumb_box_dy"), 0, -10000, 10000)
+        wl_cal = (wl_x > 0 and wl_y > 0)
+        th_cal = (th_dx >= 1)
+        parent_win = self._dialog_parent()
+
+        record_trace(
+            f"MORNING_PREP_CLICK sync={sync_watchlist} clear={clear_thumbs} pend={len(pending)} "
+            f"active={len(active_grid)} targets={len(sync_targets)} wl=({wl_x},{wl_y}) th=({th_dx},{th_dy})"
+        )
+
+        if sync_watchlist and not sync_targets and not clear_thumbs:
+            self.set_status("No pending or active thumbnail tickers to sync ✓", THEME["fg_success"])
+            record_trace("MORNING_PREP_BLOCKED reason=NO_PENDING")
+            messagebox.showinfo(
+                f"Sync {wl_name} Watchlist",
+                f"No pending or active thumbnail tickers found to sync into '{wl_name}'.",
+                parent=parent_win,
+            )
+            return
+        if clear_thumbs and not sync_watchlist and raw_slots and not any(tok not in ("", "0") for tok in raw_slots):
+            self.set_status(f"All {len(raw_slots)} thumbnails are already '0' ✓", THEME["fg_success"])
+            record_trace("MORNING_PREP_BLOCKED reason=ALL_SLOTS_ZERO")
+            messagebox.showinfo(
+                "Clear All Thumbnails",
+                f"All {len(raw_slots)} thumbnail slots are already '0'.",
+                parent=parent_win,
+            )
+            return
+        if sync_watchlist and sync_targets and not wl_cal:
+            write_clipboard_unicode(", ".join(sync_targets), exclude_from_history=True)
+            self.set_status(
+                f"Pick Daily Watchlist in ⚙ first! ({len(sync_targets)} ticker(s) copied)",
+                THEME["fg_warning"],
+            )
+            record_trace("MORNING_PREP_BLOCKED reason=WATCHLIST_UNCALIBRATED", level="WARN")
+            messagebox.showwarning(
+                f"Sync {wl_name} Watchlist",
+                f"Watchlist '{wl_name}' isn't calibrated yet.\n\n"
+                "Open ⚙ Settings → Thinkorswim Main Chart, Thumbnails & Daily Watchlist and click "
+                "'🎯 Pick Watchlist', then hold your cursor for 1.2s over an empty row in the left-sidebar list.\n\n"
+                f"Your {len(sync_targets)} ticker(s) were copied to the clipboard.",
+                parent=parent_win,
+            )
+            return
+        if clear_thumbs and not th_cal:
+            if sync_watchlist and sync_targets and wl_cal:
+                self.set_status("Thumb #1 uncalibrated — offer Sync-only?", THEME["fg_warning"])
+                record_trace("MORNING_PREP_BLOCKED reason=THUMB_UNCALIBRATED_OFFER_PARTIAL", level="WARN")
+                if messagebox.askyesno(
+                    "Thumb #1 Not Calibrated Yet",
+                    f"Thumbnail #1 Box isn't calibrated yet (use '🎯 Pick Thumb #1' in ⚙ so we know where to click to clear tiles).\n\n"
+                    f"However, Watchlist '{wl_name}' IS calibrated and {len(sync_targets)} ticker(s) are ready.\n\n"
+                    f"Sync the {len(sync_targets)} ticker(s) into '{wl_name}' Watchlist now?",
+                    parent=parent_win,
+                ):
+                    self._confirm_and_run_morning_prep(sync_watchlist=True, clear_thumbs=False)
+                return
+            self.set_status("Pick Thumbnail #1 Box in ⚙ first!", THEME["fg_warning"])
+            record_trace("MORNING_PREP_BLOCKED reason=THUMB_UNCALIBRATED", level="WARN")
+            messagebox.showwarning(
+                "Thumb #1 Not Calibrated Yet",
+                "Thumbnail #1 Box isn't calibrated yet.\n\n"
+                "Open ⚙ Settings → Thinkorswim Main Chart, Thumbnails & Daily Watchlist and click "
+                "'🎯 Pick Thumb #1', then hold your cursor for 1.2s over the top-left thumbnail's symbol box.",
+                parent=parent_win,
+            )
+            return
+
+        parts: list[str] = []
+        if sync_watchlist:
+            if sync_targets:
+                p_preview = ", ".join(sync_targets[:20]) + (f", +{len(sync_targets) - 20} more" if len(sync_targets) > 20 else "")
+                grid_note = f" (includes {len(extra_grid_only)} on-grid: {', '.join(extra_grid_only)})" if extra_grid_only else ""
+                parts.append(f"• Sync {len(sync_targets)} ticker(s){grid_note} into Watchlist '{wl_name}':\n  {p_preview}")
+                parts.append(
+                    f"⚠ Watchlist '{wl_name}' is linked to Main TOS (Red 1) — syncing will change your Main TOS / Active Trader symbol."
+                )
+            else:
+                parts.append(f"• No pending or active thumbnail tickers to add to '{wl_name}'.")
+        if clear_thumbs:
+            if active_grid:
+                g_preview = ", ".join(active_grid)
+                parts.append(f"• Clear {len(active_grid)} active thumbnail(s) with '0' + Enter:\n  {g_preview}")
+            else:
+                parts.append("• Clear all non-'0' thumbnail slots on your grid with '0' + Enter.")
+            if sync_watchlist and sync_targets:
+                parts.append("• Safety lock: thumbnails will ONLY clear if Watchlist sync completes with 0 remaining.")
+        parts.append("Hold Esc anytime to stop.")
+
+        title = "Morning Prep" if (sync_watchlist and clear_thumbs) else (
+            f"Sync {wl_name} Watchlist" if sync_watchlist else "Clear All Thumbnails"
+        )
+        action = "morning_prep" if (sync_watchlist and clear_thumbs) else (
+            "watchlist_sync" if sync_watchlist else "clear_thumbnails"
+        )
+        if not messagebox.askyesno(title, "\n\n".join(parts), parent=parent_win):
+            record_trace(f"MORNING_PREP_CANCELED action={action}")
+            return
+
+        record_trace(
+            f"MORNING_PREP_CONFIRMED action={action} pend={len(pending)} active={len(active_grid)} targets={len(sync_targets)}"
+        )
+        self._enqueue_action(action, title)
+
     # --------------------------------------------------------------------------
     # Detached Settings Window (`⚙`) — Single-Instance, Monitor-Clamped Toplevel
     # --------------------------------------------------------------------------
+    def _open_or_focus_settings(self) -> None:
+        if self._settings_win is not None and self._settings_win.winfo_exists():
+            try:
+                self._settings_win.deiconify()
+                self._settings_win.lift()
+                self._settings_win.focus_force()
+            except Exception:
+                pass
+            return
+        self._open_settings_window()
+
     def _toggle_settings_panel(self) -> None:
         if self._settings_win is not None and self._settings_win.winfo_exists():
             self._close_settings_window()
@@ -932,8 +1450,8 @@ class TickerAutomationApp:
             font=("Segoe UI", 7), fg=THEME["fg_secondary"], bg=THEME["bg_card"], anchor="w", wraplength=445, justify="left",
         ).grid(row=8, column=0, columnspan=5, sticky="w", pady=(3, 0))
 
-        # ---- CARD 2: THINKORSWIM MAIN CHART ----
-        c_tos = make_card("THINKORSWIM MAIN CHART (PASS 2 & MOVE-TO-MAIN TARGET)")
+        # ---- CARD 2: THINKORSWIM MAIN CHART, THUMBNAILS & DAILY WATCHLIST ----
+        c_tos = make_card("THINKORSWIM MAIN CHART, THUMBNAILS & DAILY WATCHLIST")
         make_lbl(c_tos, "Main TOS Window:", 1, 0)
         tk.Label(c_tos, textvariable=self.var_tos_win_lbl, font=("Consolas", 8), fg=THEME["fg_primary"], bg=THEME["bg_card"]).grid(row=1, column=1, columnspan=3, sticky="w", pady=2)
         make_lbl(c_tos, "Main Symbol Box (X, Y):", 2, 0)
@@ -949,6 +1467,69 @@ class TickerAutomationApp:
         )
         b_pick_tos.grid(row=0, column=2, padx=(4, 0))
         self._pick_buttons.append(b_pick_tos)
+
+        make_lbl(c_tos, "Thumb #1 Offset (dX, dY):", 3, 0)
+        th_cf = tk.Frame(c_tos, bg=THEME["bg_card"])
+        th_cf.grid(row=3, column=1, columnspan=4, sticky="w")
+        make_ent(th_cf, self.var_thumb_dx, 5, 0, 0)
+        make_ent(th_cf, self.var_thumb_dy, 5, 0, 1)
+        b_pick_th = tk.Button(
+            th_cf, text="🎯 Pick Thumb #1", font=("Segoe UI", 8),
+            bg=THEME["bg_button"], fg=THEME["fg_primary"],
+            activebackground=THEME["bg_button_hover"], relief="flat", padx=7, cursor="hand2",
+            command=lambda: self._start_hold_still_picker("tos_thumb"),
+        )
+        b_pick_th.grid(row=0, column=2, padx=(4, 8))
+        self._pick_buttons.append(b_pick_th)
+        tk.Label(th_cf, text="Slots:", font=("Segoe UI", 8), fg=THEME["fg_secondary"], bg=THEME["bg_card"]).grid(row=0, column=3, padx=(0, 3))
+        tk.Spinbox(
+            th_cf, from_=2, to=16, width=3, textvariable=self.var_thumb_slots,
+            font=("Consolas", 8), bg=THEME["bg_input"], fg=THEME["fg_primary"],
+            buttonbackground=THEME["bg_button"], insertbackground=THEME["fg_primary"], relief="flat", justify="center",
+        ).grid(row=0, column=4)
+
+        make_lbl(c_tos, "Daily Watchlist (X, Y):", 4, 0)
+        wl_cf = tk.Frame(c_tos, bg=THEME["bg_card"])
+        wl_cf.grid(row=4, column=1, columnspan=4, sticky="w")
+        make_ent(wl_cf, self.var_wl_x, 5, 0, 0)
+        make_ent(wl_cf, self.var_wl_y, 5, 0, 1)
+        b_pick_wl = tk.Button(
+            wl_cf, text="🎯 Pick Watchlist", font=("Segoe UI", 8),
+            bg=THEME["bg_button"], fg=THEME["fg_primary"],
+            activebackground=THEME["bg_button_hover"], relief="flat", padx=7, cursor="hand2",
+            command=lambda: self._start_hold_still_picker("tos_watchlist"),
+        )
+        b_pick_wl.grid(row=0, column=2, padx=(4, 8))
+        self._pick_buttons.append(b_pick_wl)
+        tk.Label(wl_cf, text="List:", font=("Segoe UI", 8), fg=THEME["fg_secondary"], bg=THEME["bg_card"]).grid(row=0, column=3, padx=(0, 3))
+        make_ent(wl_cf, self.var_wl_name, 7, 0, 4)
+
+        make_lbl(c_tos, "Morning Prep:", 5, 0)
+        mp_cf = tk.Frame(c_tos, bg=THEME["bg_card"])
+        mp_cf.grid(row=5, column=1, columnspan=4, sticky="w", pady=(2, 0))
+        tk.Button(
+            mp_cf, text="🌅 Sync & Clear", font=("Segoe UI", 8, "bold"),
+            bg=THEME["bg_accent"], fg=THEME["fg_primary"],
+            activebackground=THEME["bg_accent_hover"], relief="flat", padx=7, pady=1, cursor="hand2",
+            command=lambda: self._confirm_and_run_morning_prep(sync_watchlist=True, clear_thumbs=True),
+        ).grid(row=0, column=0, padx=(0, 4))
+        tk.Button(
+            mp_cf, text="📥 Sync Watchlist", font=("Segoe UI", 8),
+            bg=THEME["bg_button"], fg=THEME["fg_primary"],
+            activebackground=THEME["bg_button_hover"], relief="flat", padx=7, pady=1, cursor="hand2",
+            command=lambda: self._confirm_and_run_morning_prep(sync_watchlist=True, clear_thumbs=False),
+        ).grid(row=0, column=1, padx=(0, 4))
+        tk.Button(
+            mp_cf, text="🧹 Clear Tiles", font=("Segoe UI", 8),
+            bg=THEME["bg_button"], fg=THEME["fg_primary"],
+            activebackground=THEME["bg_button_hover"], relief="flat", padx=7, pady=1, cursor="hand2",
+            command=lambda: self._confirm_and_run_morning_prep(sync_watchlist=False, clear_thumbs=True),
+        ).grid(row=0, column=2)
+
+        tk.Label(
+            c_tos, textvariable=self.var_morning_cal_lbl, font=("Consolas", 8),
+            fg=THEME["fg_secondary"], bg=THEME["bg_card"], anchor="w",
+        ).grid(row=6, column=1, columnspan=4, sticky="w", pady=(1, 0))
 
         # ---- CARD 3: BOOKMAP & DILUTIONTRACKER BROWSER ----
         c_bm = make_card("BOOKMAP & DILUTIONTRACKER BROWSER")
@@ -1150,6 +1731,13 @@ class TickerAutomationApp:
         self.var_tos_y = tk.StringVar(value=str(self.config.get("tos_symbol_rel_y", 0)))
         saved_tos_t = (self.config.get("tos_window_title") or "").strip()
         self.var_tos_win_lbl = tk.StringVar(value=saved_tos_t or "Not picked")
+        self.var_thumb_dx = tk.StringVar(value=str(self.config.get("tos_thumb_box_dx", 0)))
+        self.var_thumb_dy = tk.StringVar(value=str(self.config.get("tos_thumb_box_dy", 0)))
+        self.var_thumb_slots = tk.IntVar(value=_safe_int(self.config.get("thumbnail_grid_slots", 8), 8, 2, 16))
+        self.var_wl_x = tk.StringVar(value=str(self.config.get("tos_watchlist_rel_x", 0)))
+        self.var_wl_y = tk.StringVar(value=str(self.config.get("tos_watchlist_rel_y", 0)))
+        self.var_wl_name = tk.StringVar(value=str(self.config.get("tos_watchlist_name", "Daily") or "Daily"))
+        self.var_morning_cal_lbl = tk.StringVar(value=self._format_morning_cal_summary())
 
         self.var_bm_focus_ms = tk.StringVar(value=str(self.config.get("bookmap_focus_delay_ms", 220)))
         self.var_bm_dialog_ms = tk.StringVar(value=str(self.config.get("bookmap_dialog_delay_ms", 280)))
@@ -1220,6 +1808,26 @@ class TickerAutomationApp:
                 self._calibrated_tos_hwnd = 0
                 self.var_tos_win_lbl.set("Not picked")
 
+            new_th_dx = _safe_int(self.var_thumb_dx.get(), 0, -10000, 10000)
+            new_th_dy = _safe_int(self.var_thumb_dy.get(), 0, -10000, 10000)
+            self.config["tos_thumb_box_dx"] = new_th_dx
+            self.config["tos_thumb_box_dy"] = new_th_dy
+            self.config["thumbnail_grid_slots"] = _safe_int(self.var_thumb_slots.get(), 8, 2, 16)
+            if new_th_dx <= 0:
+                self.config["tos_thumb_window_dpi"] = 0
+                self.config["tos_thumb_window_rect"] = None
+
+            new_wl_x = _safe_int(self.var_wl_x.get(), 0, -10000, 30000)
+            new_wl_y = _safe_int(self.var_wl_y.get(), 0, -10000, 30000)
+            self.config["tos_watchlist_rel_x"] = new_wl_x
+            self.config["tos_watchlist_rel_y"] = new_wl_y
+            self.config["tos_watchlist_name"] = self.var_wl_name.get().strip() or "Daily"
+            if new_wl_x <= 0 and new_wl_y <= 0:
+                self.config["tos_watchlist_window_title"] = ""
+                self.config["tos_watchlist_window_rect"] = None
+                self.config["tos_watchlist_window_maximized"] = None
+                self.config["tos_watchlist_window_dpi"] = 0
+
             self.config["promote_tos_mode"] = _PROMOTE_LABELS_REV.get(self.var_promote_mode_lbl.get(), "main_only")
             self.config["clipboard_after_deep_dive"] = _CLIP_LABELS_REV.get(self.var_clip_mode_lbl.get(), "keep_ticker")
             self.config["pinned_tab_index"] = _safe_int(self.tab_index_var.get(), 6, 1, 8)
@@ -1252,6 +1860,7 @@ class TickerAutomationApp:
             self._register_all_hotkeys()
             self.launch_btn.configure(text=self._launch_button_text())
             self._sync_webull_widget_states()
+            self._refresh_morning_cal_label()
             bad_hk = [
                 msg for _, (ok, msg) in self.hotkey_statuses.items()
                 if not ok and msg not in ("Off", "")
@@ -1327,11 +1936,16 @@ class TickerAutomationApp:
         """
         Zero-rush Hold-Still (1.2s) coordinate picker for:
           - `'tos'` (Main@thinkorswim Symbol Box)
+          - `'tos_thumb'` (Thumbnail #1 Symbol Box on N-chart grid)
+          - `'tos_watchlist'` (Left Sidebar Daily Watchlist Symbol Column)
           - `'bm_symbol'` (Bookmap Symbol Box)
           - `'bm_subscribe'` (Bookmap Subscribe Button)
           - `'webull'` (Webull Desktop Symbol Box)
         """
         if self._coach_active:
+            return
+        if self._worker_busy:
+            self.set_status("Wait for current action to finish first!", THEME["fg_warning"])
             return
         self._cancel_bind_mode(resume_hotkeys=True)
         self._coach_active = True
@@ -1340,6 +1954,8 @@ class TickerAutomationApp:
 
         desc_map = {
             "tos": ("Main TOS", "Symbol Input Box", "tos"),
+            "tos_thumb": ("Thumbnail Grid", "Slot #1 Symbol Box", "tos"),
+            "tos_watchlist": ("Daily Watchlist", "Symbol Column Row", "tos"),
             "bm_symbol": ("Bookmap", "Symbol Input Box", "bookmap"),
             "bm_subscribe": ("Bookmap", "Subscribe Button", "bookmap"),
             "webull": ("Webull", "Symbol Input Box", "webull"),
@@ -1397,7 +2013,13 @@ class TickerAutomationApp:
                 if root_hwnd != anchor_hwnd or math.hypot(cx - anchor_x, cy - anchor_y) > COACH_ANCHOR_RADIUS_PX or steady_since is None:
                     anchor_x, anchor_y, anchor_hwnd, steady_since = cx, cy, root_hwnd, now
                 rem = max(0.0, COACH_HOLD_SEC - (now - steady_since))
-                note = " (pick MAIN chart, not grid!)" if (expected_kind == "tos" and len(extract_tos_title_slots(cur_title)) > 1) else ""
+                note = ""
+                if pick_kind == "tos" and len(extract_tos_title_slots(cur_title)) > 1:
+                    note = " (pick MAIN chart, not grid!)"
+                elif pick_kind == "tos_thumb" and len(extract_tos_raw_title_slots(cur_title)[0]) < 2:
+                    note = " (hover Slot #1 on multi-chart grid!)"
+                elif pick_kind == "tos_watchlist":
+                    note = " (left sidebar Symbol column)"
                 if rem <= 0.0:
                     self._finish_hold_still_pick(pick_kind, cx, cy, anchor_hwnd, cur_title)
                     return
@@ -1432,6 +2054,78 @@ class TickerAutomationApp:
         self._cleanup_coach()
         self.set_status(reason, THEME["fg_warning"])
 
+    def _commit_tos_thumb_pick(
+        self,
+        pt_x: int,
+        pt_y: int,
+        hwnd: int,
+        raw_title: str,
+        rect_list: list[int],
+        dpi: int,
+        zoomed: bool,
+        cells: list,
+        locked: bool,
+        raw_slots: list[str],
+    ) -> None:
+        if not locked or not cells:
+            record_trace(
+                f"PICK_REJECTED kind=tos_thumb reason=GRID_UNLOCKED locked={locked} cells={len(cells or [])} title={raw_title[:24]!r}",
+                level="WARN",
+            )
+            self.set_status("Put >=2 tickers on grid & retry Pick Thumb #1", THEME["fg_error"])
+            return
+        target_cell = next(
+            (c for c in cells if c.left <= pt_x <= c.right and c.top <= pt_y <= c.bottom),
+            None,
+        )
+        if target_cell is None:
+            record_trace(
+                f"PICK_REJECTED kind=tos_thumb reason=OUTSIDE_CELL pt=({pt_x},{pt_y})",
+                level="WARN",
+            )
+            self.set_status("Cursor outside thumbnail grid cell — retry!", THEME["fg_error"])
+            return
+        vis_left, vis_top, _, _ = get_visible_frame_rect(hwnd, tuple(rect_list), zoomed)
+        dx = int(pt_x - max(target_cell.left, vis_left))
+        dy = int(pt_y - target_cell.header_y)
+        dpi_sc = max(1.0, float(dpi or 96) / 96.0)
+        min_chrome_y = int(vis_top + round(42 * dpi_sc))
+        if not target_cell.ocr_confirmed:
+            record_trace(
+                f"PICK_REJECTED kind=tos_thumb reason=UNCONFIRMED_HEADER d=({dx},{dy}) "
+                f"hdr_y={target_cell.header_y} top={target_cell.top} conf={target_cell.ocr_confirmed} tidx={target_cell.title_idx}",
+                level="WARN",
+            )
+            self.set_status("Could not verify tile header — put ticker in Slot #1 & retry!", THEME["fg_error"])
+            return
+        dy_lo = -int(round(56 * dpi_sc))
+        dy_hi = int(round(36 * dpi_sc))
+        if not (1 <= dx <= int(220 * dpi_sc) and dy_lo <= dy <= dy_hi and pt_y >= min_chrome_y):
+            record_trace(
+                f"PICK_REJECTED kind=tos_thumb reason=OUT_OF_HEADER d=({dx},{dy}) pt_y={pt_y} min_y={min_chrome_y} "
+                f"hdr_y={target_cell.header_y} top={target_cell.top} conf={target_cell.ocr_confirmed} tidx={target_cell.title_idx}",
+                level="WARN",
+            )
+            self.set_status("Hover Thumbnail #1's symbol box (top bar, not chart canvas)!", THEME["fg_error"])
+            return
+        self.config["tos_thumb_box_dx"] = dx
+        self.config["tos_thumb_box_dy"] = dy
+        self.config["tos_thumb_window_dpi"] = dpi
+        self.config["tos_thumb_window_rect"] = rect_list
+        if 2 <= len(raw_slots) <= 16:
+            self.config["thumbnail_grid_slots"] = len(raw_slots)
+            if hasattr(self, "var_thumb_slots"):
+                self.var_thumb_slots.set(len(raw_slots))
+        if hasattr(self, "var_thumb_dx"):
+            self.var_thumb_dx.set(str(dx))
+            self.var_thumb_dy.set(str(dy))
+        self._refresh_morning_cal_label()
+        self.save_config()
+        record_trace(f"PICK_SAVED kind=tos_thumb d=({dx},{dy}) slots={len(raw_slots)} title={raw_title[:24]!r}")
+        self._request_live_diagnostics_refresh()
+        self.set_status(f"Thumb #1 Box offset ({dx},{dy}) ✓", THEME["fg_success"])
+        flash_highlight_box(pt_x, pt_y, border_rgb=(63, 185, 80), duration_ms=700)
+
     def _finish_hold_still_pick(self, pick_kind: str, pt_x: int, pt_y: int, hwnd: int, raw_title: str) -> None:
         self._cleanup_coach()
         with per_monitor_dpi_context():
@@ -1446,8 +2140,46 @@ class TickerAutomationApp:
             self.set_status("Cursor outside window interior — retry!", THEME["fg_error"])
             return
 
-        flash_highlight_box(pt_x, pt_y, border_rgb=(63, 185, 80), duration_ms=700)
         rect_list = [int(rc.left), int(rc.top), w, h]
+
+        if pick_kind == "tos_thumb":
+            raw_slots, tr = extract_tos_raw_title_slots(raw_title)
+            if not tr or len(raw_slots) < 2:
+                record_trace(f"PICK_REJECTED kind=tos_thumb reason=NOT_MULTI_GRID title={raw_title[:24]!r}", level="WARN")
+                self.set_status("Hover Slot #1 on your multi-chart Flexible Grid!", THEME["fg_error"])
+                return
+            from deepdive_engine import get_hwnd_pid, get_pid_info_and_elevation, get_window_class
+            pid = get_hwnd_pid(hwnd)
+            exe_b, exe_f, elev = get_pid_info_and_elevation(pid)
+            win_obj = WindowInfo(
+                hwnd, pid, exe_b, exe_f, get_window_class(hwnd), raw_title,
+                tuple(rect_list), dpi, False, zoomed, elev, False,
+            )
+            cells, locked = self.grid_tracker.get_or_scan_locked_cells(win_obj, None, hud_exclude_rect=self._own_hud_rect())
+            hov_cell = (
+                next((c for c in cells if c.left <= pt_x <= c.right and c.top <= pt_y <= c.bottom), None)
+                if (locked and cells) else None
+            )
+            if locked and cells and hov_cell is not None and hov_cell.ocr_confirmed:
+                self._commit_tos_thumb_pick(pt_x, pt_y, hwnd, raw_title, rect_list, dpi, zoomed, cells, locked, raw_slots)
+            else:
+                self.set_status("Locking thumbnail grid headers...", THEME["fg_warning"])
+
+                def _bg_thumb():
+                    c2, lk2 = self.grid_tracker.get_or_scan_locked_cells(win_obj, self.sidecar, hud_exclude_rect=self._own_hud_rect())
+                    if lk2 and c2:
+                        h2 = next((c for c in c2 if c.left <= pt_x <= c.right and c.top <= pt_y <= c.bottom), None)
+                        if h2 is not None and not h2.ocr_confirmed:
+                            conf_c = self.grid_tracker.confirm_cell_header(
+                                win_obj, h2, self.sidecar, hud_exclude_rect=self._own_hud_rect(),
+                            )
+                            if conf_c is not None:
+                                c2 = [conf_c if c.title_idx == conf_c.title_idx else c for c in c2]
+                    if not self._closing:
+                        self.root.after(0, lambda: self._commit_tos_thumb_pick(pt_x, pt_y, hwnd, raw_title, rect_list, dpi, zoomed, c2, lk2, raw_slots))
+
+                threading.Thread(target=_bg_thumb, daemon=True).start()
+            return
 
         if pick_kind == "tos":
             norm_t = normalize_tos_title(raw_title) or "thinkorswim"
@@ -1463,6 +2195,23 @@ class TickerAutomationApp:
                 self.var_tos_y.set(str(rel_y))
                 self.var_tos_win_lbl.set(norm_t)
             self.set_status(f"Main TOS locked ({rel_x},{rel_y}) ✓", THEME["fg_success"])
+        elif pick_kind == "tos_watchlist":
+            dpi_sc = max(1.0, float(dpi or 96) / 96.0)
+            if rel_x >= int(420 * dpi_sc):
+                self.set_status("Hover the left-sidebar Daily Watchlist column (<420px)!", THEME["fg_error"])
+                return
+            norm_t = normalize_tos_title(raw_title) or "Main@thinkorswim"
+            self.config["tos_watchlist_rel_x"] = rel_x
+            self.config["tos_watchlist_rel_y"] = rel_y
+            self.config["tos_watchlist_window_title"] = norm_t
+            self.config["tos_watchlist_window_rect"] = rect_list
+            self.config["tos_watchlist_window_maximized"] = zoomed
+            self.config["tos_watchlist_window_dpi"] = dpi
+            if hasattr(self, "var_wl_x"):
+                self.var_wl_x.set(str(rel_x))
+                self.var_wl_y.set(str(rel_y))
+            self._refresh_morning_cal_label()
+            self.set_status(f"Daily Watchlist ({rel_x},{rel_y}) ✓", THEME["fg_success"])
         elif pick_kind == "bm_symbol":
             self.config["bookmap_symbol_rel_x"] = rel_x
             self.config["bookmap_symbol_rel_y"] = rel_y
@@ -1498,8 +2247,9 @@ class TickerAutomationApp:
                 self._sync_webull_widget_states()
             self.set_status(f"Webull Box ({rel_x},{rel_y}) ✓", THEME["fg_success"])
 
+        flash_highlight_box(pt_x, pt_y, border_rgb=(63, 185, 80), duration_ms=700)
         self.save_config()
-        record_trace(f"PICK_SAVED kind={pick_kind} rel=({rel_x},{rel_y}) title={norm_t if pick_kind == 'tos' else raw_title[:24]!r}")
+        record_trace(f"PICK_SAVED kind={pick_kind} rel=({rel_x},{rel_y}) title={norm_t if pick_kind in ('tos', 'tos_watchlist') else raw_title[:24]!r}")
         self._request_live_diagnostics_refresh()
 
     def _build_current_diagnostics_report(self) -> str:
@@ -1518,6 +2268,7 @@ class TickerAutomationApp:
             pending_action=self._diag_pending_action,
             events_log_path=AUTOMATION_EVENTS_LOG_PATH,
             crash_log_path=CRASH_LOG_PATH,
+            thumb_pending=self.thumb_ledger.get_pending(),
         )
 
     def _write_live_diagnostics_now(self) -> bool:
@@ -1861,13 +2612,17 @@ class TickerAutomationApp:
         return self.staged_ticker
 
     def _schedule_entry_poll(self) -> None:
+        if self._closing:
+            return
         try:
+            if self._morning_prep_active and is_user_escape_pressed():
+                self._morning_cancel_evt.set()
             self._check_manual_edit_click()
             self._sync_entry_to_staged_ticker()
         except Exception as e:
             log_error("Entry poll error", e)
         if not self._closing:
-            self.root.after(25, self._schedule_entry_poll)
+            self._entry_poll_after_id = self.root.after(25, self._schedule_entry_poll)
 
     def set_status(self, message: str, color: str = THEME["fg_secondary"]) -> None:
         self._diag_last_status = str(message or "")
@@ -1983,7 +2738,7 @@ class TickerAutomationApp:
 
         threading.Thread(target=_bg, daemon=True).start()
         if not self._closing:
-            self.root.after(12000, self._schedule_background_grid_warmup)
+            self._warmup_after_id = self.root.after(12000, self._schedule_background_grid_warmup)
 
     def _own_hud_rect(self) -> tuple[int, int, int, int] | None:
         if not self._top_hwnd or not user32.IsWindow(self._top_hwnd):
@@ -2174,6 +2929,103 @@ class TickerAutomationApp:
         )
         return sym, det, src_hwnd, used_fb
 
+    def _resolve_single_step_hotkey_ticker(
+        self, job: dict, wins: list[WindowInfo]
+    ) -> tuple[str, str, str]:
+        """
+        Hover/focus-smart ticker resolver for single-step hotkeys (`bm_only` Alt+W, `dt_only`):
+          - Returns `(ticker, detail_msg, mode)` where `mode` in `("hover", "focus", "staged", "abort")`.
+          - Aborts cleanly without falling back to `staged_ticker` if cursor hovers an empty/unreadable TOS or Webull tile!
+        """
+        snap = job.get("snap") or (0, "", "", "", "miss", False, "")
+        kind_c = str(snap[1] or "")
+        webull_hover_on = (
+            kind_c == "webull"
+            and bool(self.config.get("webull_enabled", False))
+            and bool(self.config.get("webull_allow_hover_source", True))
+        )
+        if kind_c == "tos" or webull_hover_on:
+            sym, det, _, _, _ = self._resolve_hover_chart_ticker_ex(job, wins, for_promote_tos=False)
+            if not sym:
+                return "", (det or "Hovered TOS slot is empty or unreadable"), "abort"
+            return sym, det, "hover"
+
+        fg_hwnd = int(job.get("fg_at_press") or 0)
+        by_hwnd = {w.hwnd: w for w in wins}
+        fg_win = by_hwnd.get(fg_hwnd)
+        if (
+            fg_win is not None
+            and not fg_win.is_iconic
+            and classify_exe_and_class(fg_win.exe_name, fg_win.exe_path, fg_win.class_name, include_webull=False) == "tos"
+        ):
+            t_list, diff_sym, diff_age = self.grid_tracker.observe_tos_window(fg_win)
+            if diff_sym and diff_age <= 3.5 and not self.grid_tracker.is_recent_own_push(diff_sym, 10.0):
+                return diff_sym, f"{diff_sym} ← TOS (typed) ✓", "focus"
+            raw_s, tr_s = extract_tos_raw_title_slots(fg_win.title)
+            sc_st, sc_sym, sc_msg = self.grid_tracker._check_single_chart_shortcut(t_list, raw_s, tr_s)
+            if sc_st == "hit" and sc_sym:
+                return sc_sym, sc_msg, "focus"
+
+        return "", "", "staged"
+
+    def _run_morning_prep_job(self, *, sync_watchlist: bool, clear_thumbs: bool) -> None:
+        self._morning_cancel_evt.clear()
+        self._morning_prep_active = True
+        try:
+            slots, _ = self._snapshot_thumbnail_ledger_once(is_startup=False)
+            red1_note = ""
+            if sync_watchlist:
+                pending = self.thumb_ledger.get_pending()
+                active_grid = [s for s in slots if s]
+                unsynced_grid = self.thumb_ledger.filter_not_watchlist_synced_today(active_grid)
+                sync_targets = list(dict.fromkeys(pending + unsynced_grid))
+                if sync_targets:
+                    self.set_status(
+                        f"Syncing {len(sync_targets)} ticker(s) to Watchlist (hold Esc to stop)...",
+                        THEME["fg_warning"],
+                    )
+                    res_wl = append_tickers_to_tos_watchlist(
+                        sync_targets,
+                        self.config,
+                        self.grid_tracker,
+                        self.sidecar,
+                        on_ticker_synced=self.thumb_ledger.mark_synced,
+                        cancel_check=self._morning_cancel_evt.is_set,
+                    )
+                    self._request_live_diagnostics_refresh()
+                    if not res_wl.ok or res_wl.remaining:
+                        self.set_status(res_wl.message, THEME["fg_warning"])
+                        return
+                    if res_wl.last_red1_symbol:
+                        red1_note = f" | Main TOS: {res_wl.last_red1_symbol}"
+                    if not clear_thumbs:
+                        self.set_status(res_wl.message, THEME["fg_success"])
+                        return
+                elif not clear_thumbs:
+                    self.set_status("No pending or active thumbnail tickers ✓", THEME["fg_success"])
+                    return
+
+            if clear_thumbs:
+                if red1_note and not self._morning_cancel_evt.is_set():
+                    time.sleep(0.20)
+                if self._morning_cancel_evt.is_set():
+                    self.set_status("Morning prep canceled by Esc", THEME["fg_warning"])
+                    return
+                res_cl = clear_tos_thumbnail_slots(
+                    self.config,
+                    self.grid_tracker,
+                    self.sidecar,
+                    hud_exclude_rect=self._own_hud_rect(),
+                    restore_focus_hwnd=int(self._top_hwnd or 0),
+                    cancel_check=self._morning_cancel_evt.is_set,
+                    on_progress=lambda i, n, s: self.set_status(f"Clearing {i}/{n}: {s}...", THEME["fg_warning"]),
+                )
+                self._request_live_diagnostics_refresh()
+                col = THEME["fg_success"] if res_cl.ok else THEME["fg_warning"]
+                self.set_status(f"{res_cl.message}{red1_note}", col)
+        finally:
+            self._morning_prep_active = False
+
     def _execute_job_locked(self, job: dict) -> None:
         action = job["action"]
         source = job["source"]
@@ -2235,14 +3087,14 @@ class TickerAutomationApp:
 
             if action == "hover_deep_dive":
                 wins = enum_visible_top_windows()
-                sym, det, _, _, l_state = self._resolve_hover_chart_ticker_ex(job, wins, for_promote_tos=False)
+                sym, det, src_h, _, l_state = self._resolve_hover_chart_ticker_ex(job, wins, for_promote_tos=False)
                 if not sym:
                     record_trace(f"HOVER_DD ({source}) -> {l_state.upper()} ({det})", level="WARN")
                     self.set_status(det, THEME["fg_warning"])
                     return
                 self._stage_ticker_atomic(sym, det, wait_sync=True)
                 self._record_recent_ticker(sym)
-                self._run_deep_dive_locked(sym, source=source, skip_ti_guard=True)
+                self._run_deep_dive_locked(sym, source=source, skip_ti_guard=True, src_hwnd=src_h)
                 return
 
             if action == "promote_tos":
@@ -2284,10 +3136,30 @@ class TickerAutomationApp:
                 self._run_deep_dive_locked(sym, source=source, skip_ti_guard=True)
                 return
 
-            # Staged actions: deep_dive, bm_only, dt_only, webull_only
+            # Morning Prep / Watchlist Sync / Clear Thumbnails
+            if action in ("morning_prep", "watchlist_sync", "clear_thumbnails"):
+                self._run_morning_prep_job(
+                    sync_watchlist=(action in ("morning_prep", "watchlist_sync")),
+                    clear_thumbs=(action in ("morning_prep", "clear_thumbnails")),
+                )
+                return
+
+            # Staged & hover-smart actions: deep_dive, bm_only, dt_only, webull_only
             explicit = job.get("explicit_ticker") or ""
             skip_ti = bool(explicit)
             ticker = explicit or ""
+            if not ticker and action in ("bm_only", "dt_only") and str(source).startswith("Hotkey"):
+                wins_hk = enum_visible_top_windows()
+                h_sym, h_det, h_mode = self._resolve_single_step_hotkey_ticker(job, wins_hk)
+                if h_mode == "abort":
+                    record_trace(f"{action.upper()}_HOVER ({source}) -> ABORT ({h_det})", level="WARN")
+                    self.set_status(h_det, THEME["fg_warning"])
+                    return
+                if h_mode in ("hover", "focus") and h_sym:
+                    self._stage_ticker_atomic(h_sym, h_det, wait_sync=True)
+                    ticker = h_sym
+                    skip_ti = True
+
             if not ticker:
                 settle_guard_sec = max(0, _safe_int(self.config.get("ti_settle_guard_ms"), 400)) / 1000.0
                 elapsed_ti = time.perf_counter() - self._last_ti_burst_ts
@@ -2300,14 +3172,15 @@ class TickerAutomationApp:
                 return
 
             self._record_recent_ticker(ticker)
+            snap_h = int((job.get("snap") or (0,))[0] or 0)
             if action == "bm_only":
-                self._run_deep_dive_locked(ticker, source=source, skip_browser=True, skip_webull=True, skip_ti_guard=True)
+                self._run_deep_dive_locked(ticker, source=source, skip_browser=True, skip_webull=True, skip_ti_guard=True, src_hwnd=snap_h)
             elif action == "dt_only":
-                self._run_deep_dive_locked(ticker, source=source, skip_bookmap=True, skip_webull=True, skip_ti_guard=True)
+                self._run_deep_dive_locked(ticker, source=source, skip_bookmap=True, skip_webull=True, skip_ti_guard=True, src_hwnd=snap_h)
             elif action == "webull_only":
-                self._run_deep_dive_locked(ticker, source=source, skip_bookmap=True, skip_browser=True, skip_ti_guard=True)
+                self._run_deep_dive_locked(ticker, source=source, skip_bookmap=True, skip_browser=True, skip_ti_guard=True, src_hwnd=snap_h)
             else:
-                self._run_deep_dive_locked(ticker, source=source, skip_ti_guard=skip_ti or True)
+                self._run_deep_dive_locked(ticker, source=source, skip_ti_guard=skip_ti or True, src_hwnd=snap_h)
         except Exception as e:
             log_error(f"Worker job error ({action})", e)
             self.set_status(f"Error: {e}", THEME["fg_error"])
@@ -2582,11 +3455,11 @@ class TickerAutomationApp:
         while step < max_steps:
             fg_now = int(user32.GetForegroundWindow() or 0)
             if fg_now and is_tos_process_hwnd(fg_now):
-                raise RuntimeError("Blocked Bookmap tab switch: Thinkorswim owns foreground")
+                raise TosForegroundError("Blocked Bookmap tab switch: Thinkorswim owns foreground")
             if fg_now != cur_hwnd:
-                if not focus_window_no_alt(cur_hwnd, max_attempts=6):
+                if not focus_window_no_alt(cur_hwnd, max_attempts=6, respect_tos=True):
                     return False, cur_hwnd
-                wait_for_stable_foreground(cur_hwnd, settle_ms=70, max_total_ms=300)
+                wait_for_stable_foreground(cur_hwnd, settle_ms=70, max_total_ms=300, respect_tos=True)
                 inp_tab_u = INPUT(type=INPUT_KEYBOARD)
                 inp_tab_u.union.ki = KEYBDINPUT(wVk=VK_TAB, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
                 user32.SendInput(1, ctypes.byref(inp_tab_u), ctypes.sizeof(INPUT))
@@ -2599,7 +3472,7 @@ class TickerAutomationApp:
             try:
                 send_ctrl_vk_guarded(VK_TAB, shift=reverse, hold_sec=0.025, expected_hwnd=cur_hwnd, label=lbl)
             except FocusLostError:
-                if not focus_window_no_alt(cur_hwnd, max_attempts=6):
+                if not focus_window_no_alt(cur_hwnd, max_attempts=6, respect_tos=True):
                     return False, cur_hwnd
                 time.sleep(0.03)
                 try:
@@ -2621,9 +3494,9 @@ class TickerAutomationApp:
                     cur_hwnd = other_frames.pop(0)
                     pivoted = True
                     self._dismiss_stale_bookmap_subscribe_dialog(cur_hwnd)
-                    if not focus_window_no_alt(cur_hwnd, max_attempts=8):
+                    if not focus_window_no_alt(cur_hwnd, max_attempts=8, respect_tos=True):
                         return False, bm_hwnd
-                    wait_for_stable_foreground(cur_hwnd, settle_ms=90, max_total_ms=350)
+                    wait_for_stable_foreground(cur_hwnd, settle_ms=90, max_total_ms=350, respect_tos=True)
                     pt = get_window_text(cur_hwnd)
                     if self._extract_bookmap_title_ticker(pt) == target_norm:
                         return True, cur_hwnd
@@ -2641,6 +3514,51 @@ class TickerAutomationApp:
             step += 1
             self.set_status(f"[{ticker}] {step_label}: Switching BM tab ({cur_norm or '...'})...", THEME["fg_warning"])
         return False, cur_hwnd
+
+    def _describe_focus_thief(self, expected_hwnd: int = 0) -> str:
+        fg_s = int(user32.GetForegroundWindow() or 0)
+        s_exe = get_hwnd_process_name(fg_s) if fg_s else ""
+        s_cls = get_window_class(fg_s) if fg_s else ""
+        s_ttl = redact_sensitive_text(get_window_text(fg_s) or "")[:36] if fg_s else ""
+        return f"fg=0x{fg_s:X} exp=0x{int(expected_hwnd or 0):X} exe={s_exe!r} cls={s_cls!r} title={s_ttl!r}"
+
+    def _bookmap_active_title_matches(self, bm_hwnd: int, bm_pid: int, target_bm_norm: str) -> bool:
+        if not target_bm_norm:
+            return False
+        if bm_hwnd and self._extract_bookmap_title_ticker(get_window_text(bm_hwnd)) == target_bm_norm:
+            return True
+        fg_h = int(user32.GetForegroundWindow() or 0)
+        if (
+            fg_h
+            and fg_h != bm_hwnd
+            and ((bm_pid and get_hwnd_pid(fg_h) == bm_pid) or "bookmap" in get_hwnd_process_name(fg_h).lower())
+            and get_window_class(fg_h).lower() == "sunawtframe"
+        ):
+            return self._extract_bookmap_title_ticker(get_window_text(fg_h)) == target_bm_norm
+        return False
+
+    def _is_involuntary_focus_thief(self, fg_hwnd: int, bm_pid: int) -> bool:
+        if fg_hwnd == 0 or fg_hwnd == self._top_hwnd:
+            return True
+        if bm_pid and get_hwnd_pid(fg_hwnd) == bm_pid:
+            return True
+        return "bookmap" in get_hwnd_process_name(fg_hwnd).lower()
+
+    def _refocus_browser_after_steal(self, browser_hwnd: int, bm_pid: int) -> tuple[bool, str]:
+        fg_now = int(user32.GetForegroundWindow() or 0)
+        if not fg_now:
+            time.sleep(0.025)
+            fg_now = int(user32.GetForegroundWindow() or 0)
+        if fg_now and is_tos_process_hwnd(fg_now):
+            raise TosForegroundError(f"Thinkorswim took foreground ({hex(fg_now)})")
+        if fg_now != browser_hwnd and not self._is_involuntary_focus_thief(fg_now, bm_pid):
+            return False, "USER_SWITCHED_WINDOW"
+        focus_window_no_alt(browser_hwnd, max_attempts=8, respect_tos=True)
+        wait_for_stable_foreground(browser_hwnd, settle_ms=85, max_total_ms=480, respect_tos=True)
+        fg_after = int(user32.GetForegroundWindow() or 0)
+        if fg_after and is_tos_process_hwnd(fg_after):
+            raise TosForegroundError(f"Thinkorswim took foreground ({hex(fg_after)})")
+        return (fg_after == browser_hwnd), ("OK" if fg_after == browser_hwnd else "REFOCUS_FAILED")
 
     def _find_browser_hwnd(self, wins: list[WindowInfo] | None = None) -> int:
         browser_exes = {b.lower() for b in self.config.get("browser_executables", [])}
@@ -2729,6 +3647,7 @@ class TickerAutomationApp:
         skip_browser: bool = False,
         skip_webull: bool = False,
         skip_ti_guard: bool = False,
+        src_hwnd: int = 0,
     ) -> None:
         t_start = time.perf_counter()
         if not skip_ti_guard:
@@ -2753,309 +3672,503 @@ class TickerAutomationApp:
         dt_enter_ts = 0.0
         dt_title_at_enter = ""
         browser_hwnd = 0
-
-        # ======================================================================
-        # STEP 1: BOOKMAP (3-Stage Switch-Existing or Event-Driven Ctrl+T)
-        # ======================================================================
         bm_hwnd = 0
-        bm_did_dialog = False
-        if not skip_bookmap:
-            t_bm0 = time.perf_counter()
-            bm_lbl = "BM Only" if (skip_browser and skip_webull) else "Step 1/2"
-            switch_bm = bool(self.config.get("bookmap_switch_existing_tab", True))
-            target_bm_norm = normalize_bookmap_symbol(ticker)
-            bm_done = False
-            post_enter_elapsed = 0.0
+        bm_pid = 0
+        bm_ent_ts = 0.0
+        bm_sub_diag = ""
+        owned_fg = False
 
-            self.set_status(f"[{ticker}] {bm_lbl}: Focusing Bookmap...", THEME["fg_warning"])
-            matched_bm = self._find_bookmap_chart_for_ticker(ticker, wins) if switch_bm else 0
-            bm_hwnd = matched_bm or self._find_bookmap_hwnd(wins)
-            bm_pid = get_hwnd_pid(bm_hwnd) if bm_hwnd else 0
-            bm_was_ic = bool(bm_hwnd and user32.IsIconic(bm_hwnd))
+        try:
+            # ==================================================================
+            # STEP 1: BOOKMAP (3-Stage Switch-Existing or Event-Driven Ctrl+T)
+            # ==================================================================
+            bm_did_dialog = False
+            if not skip_bookmap:
+                t_bm0 = time.perf_counter()
+                need_handoff = (not skip_browser) or (not skip_webull)
+                bm_lbl = "BM Only" if not need_handoff else "Step 1/2"
+                switch_bm = bool(self.config.get("bookmap_switch_existing_tab", True))
+                target_bm_norm = normalize_bookmap_symbol(ticker)
+                bm_done = False
+                post_enter_elapsed = 0.0
 
-            if bm_hwnd:
-                self._dismiss_stale_bookmap_subscribe_dialog(bm_hwnd)
+                self.set_status(f"[{ticker}] {bm_lbl}: Focusing Bookmap...", THEME["fg_warning"])
+                matched_bm = self._find_bookmap_chart_for_ticker(ticker, wins) if switch_bm else 0
+                bm_hwnd = matched_bm or self._find_bookmap_hwnd(wins)
+                bm_pid = get_hwnd_pid(bm_hwnd) if bm_hwnd else 0
+                bm_was_ic = bool(bm_hwnd and user32.IsIconic(bm_hwnd))
 
-            if bm_hwnd and focus_window_no_alt(bm_hwnd, max_attempts=14):
-                bm_foc_ms = _safe_int(self.config.get("bookmap_focus_delay_ms"), 220, 50, 5000)
-                eff_bm_settle = max(300, bm_foc_ms + 100) if bm_was_ic else bm_foc_ms
-                bm_stable = wait_for_stable_foreground(bm_hwnd, settle_ms=eff_bm_settle, max_total_ms=950)
-                if not bm_stable and not self._is_bookmap_foreground(bm_hwnd, bm_pid):
-                    if skip_browser and skip_webull:
-                        record_trace(f"BM_ONLY '{ticker}' ({source}) -> FOCUS_FAILED", level="ERROR")
-                        self.set_status(f"[{ticker}] Could not focus Bookmap!", THEME["fg_error"])
-                        return
-                else:
-                    my_gen = self._bump_clip_gen()
-                    write_clipboard_unicode(ticker, exclude_from_history=True)
+                if bm_hwnd:
+                    self._dismiss_stale_bookmap_subscribe_dialog(bm_hwnd)
 
-                    if switch_bm and target_bm_norm and self._extract_bookmap_title_ticker(get_window_text(bm_hwnd)) == target_bm_norm:
-                        bm_done = True
-                    if not bm_done and switch_bm and target_bm_norm:
-                        approx_tabs, _ = self._sync_bookmap_log_state(bm_pid)
-                        if target_bm_norm in approx_tabs:
-                            self.set_status(f"[{ticker}] {bm_lbl}: Switching Bookmap tab...", THEME["fg_warning"])
-                            sw_ok, bm_hwnd = self._switch_bookmap_to_tab(bm_hwnd, bm_pid, ticker, approx_tabs, bm_lbl)
-                            if sw_ok:
-                                bm_done = True
-
-                    if not bm_done:
-                        bm_did_dialog = True
-                        send_ctrl_key_guarded("t", hold_sec=0.035)
-                        bm_dlg_cap = max(0.10, _safe_int(self.config.get("bookmap_dialog_delay_ms"), 280, 50, 5000) / 1000.0)
-
-                        # Event-driven wait for Subscribe JDialog to open & own foreground + 45ms Swing JTextField floor
-                        t_op = time.perf_counter()
-                        dlg_ready = False
-                        while (time.perf_counter() - t_op) < bm_dlg_cap:
-                            pop_h, pop_c, _ = get_enabled_popup_info(bm_hwnd)
-                            fg_c = int(user32.GetForegroundWindow() or 0)
-                            if pop_h and "dialog" in pop_c.lower() and fg_c == pop_h:
-                                time.sleep(0.045)
-                                dlg_ready = True
-                                break
-                            time.sleep(0.015)
-
-                        if not dlg_ready and not self._is_bookmap_foreground(bm_hwnd, bm_pid):
-                            self.set_status(f"[{ticker}] Bookmap focus stolen — retrying Ctrl+T...", THEME["fg_warning"])
-                            focus_window_no_alt(bm_hwnd, max_attempts=10)
-                            wait_for_stable_foreground(bm_hwnd, settle_ms=160, max_total_ms=550)
-                            send_ctrl_key_guarded("t", hold_sec=0.035)
-                            time.sleep(bm_dlg_cap)
-
-                        if self._is_bookmap_foreground(bm_hwnd, bm_pid):
-                            rc_bm = wintypes.RECT()
-                            user32.GetWindowRect(bm_hwnd, ctypes.byref(rc_bm))
-                            if self.config.get("bookmap_use_symbol_click", False):
-                                rx, ry = _safe_int(self.config.get("bookmap_symbol_rel_x"), 0), _safe_int(self.config.get("bookmap_symbol_rel_y"), 0)
-                                if rx or ry:
-                                    fg_now = int(user32.GetForegroundWindow() or bm_hwnd)
-                                    click_screen_point_safe(rc_bm.left + rx, rc_bm.top + ry, expected_hwnd=fg_now, restore_cursor=True)
-                                    time.sleep(0.04)
-
-                            my_gen = self._bump_clip_gen()
-                            write_clipboard_unicode(ticker, exclude_from_history=True)
-                            time.sleep(0.020)
-                            send_ctrl_key_guarded("a", hold_sec=0.028)
-                            time.sleep(0.030)
-                            send_ctrl_key_guarded("v", hold_sec=0.032)
-                            time.sleep(0.060)
-
-                            if self.config.get("bookmap_use_subscribe_click", False):
-                                sx, sy = _safe_int(self.config.get("bookmap_subscribe_rel_x"), 0), _safe_int(self.config.get("bookmap_subscribe_rel_y"), 0)
-                                if sx or sy:
-                                    fg_now = int(user32.GetForegroundWindow() or bm_hwnd)
-                                    click_screen_point_safe(rc_bm.left + sx, rc_bm.top + sy, expected_hwnd=fg_now, restore_cursor=True)
-                                    time.sleep(0.03)
-
-                            if switch_bm:
-                                self._sync_bookmap_log_state(bm_pid)
-                            pre_add_seq = self._bm_add_seq
-                            pre_alr_seq = self._bm_already_sub_seq
-                            send_enter_reliable(hold_sec=0.035)
-                            t_ent = time.perf_counter()
-
-                            if switch_bm and target_bm_norm:
-                                trans_cap = _safe_int(self.config.get("step_transition_delay_ms"), 250, 50, 5000) / 1000.0
-                                poll_budget = 0.65 if (skip_browser and skip_webull) else max(0.32, 0.08 + trans_cap)
-                                while (time.perf_counter() - t_ent) < poll_budget:
-                                    time.sleep(0.020)
-                                    if self._extract_bookmap_title_ticker(get_window_text(bm_hwnd)) == target_bm_norm:
-                                        break
-                                    approx_after, log_ok = self._sync_bookmap_log_state(bm_pid)
-                                    if log_ok and self._bm_already_sub_seq > pre_alr_seq and self._bm_last_already_sub_sym == target_bm_norm:
-                                        det_h = self._find_bookmap_chart_for_ticker(ticker)
-                                        if det_h:
-                                            focus_window_no_alt(det_h, max_attempts=8)
-                                            bm_done = True
-                                            break
-                                        t_dlg = time.perf_counter()
-                                        while (time.perf_counter() - t_dlg) < 0.35:
-                                            if not self._has_bookmap_modal_popup(bm_hwnd):
-                                                if int(user32.GetForegroundWindow() or 0) != bm_hwnd:
-                                                    focus_window_no_alt(bm_hwnd, max_attempts=6)
-                                                if int(user32.GetForegroundWindow() or 0) == bm_hwnd:
-                                                    break
-                                            time.sleep(0.020)
-                                        if int(user32.GetForegroundWindow() or 0) == bm_hwnd:
-                                            sw_p, bm_hwnd = self._switch_bookmap_to_tab(bm_hwnd, bm_pid, ticker, approx_after, bm_lbl)
-                                            if sw_p:
-                                                bm_done = True
-                                        break
-                                    if log_ok and self._bm_add_seq > pre_add_seq and self._bm_last_added_sym == target_bm_norm:
-                                        break
-                            else:
-                                time.sleep(0.09)
-                            post_enter_elapsed = time.perf_counter() - t_ent
-                        else:
-                            record_trace(f"BOOKMAP '{ticker}' ({source}) -> FOCUS_LOST_CTRL_T", level="WARN")
-                            self.set_status(f"[{ticker}] Bookmap focus lost during Ctrl+T", THEME["fg_warning"])
-                            if skip_browser and skip_webull:
-                                return
-            else:
-                if skip_browser and skip_webull:
-                    record_trace(f"BM_ONLY '{ticker}' ({source}) -> WINDOW_NOT_FOUND", level="ERROR")
-                    self.set_status(f"[{ticker}] Bookmap window not found!", THEME["fg_error"])
-                    return
-                record_trace(f"BOOKMAP '{ticker}' ({source}) -> NOT_FOUND_SKIP_TO_DT", level="WARN")
-                self.set_status(f"[{ticker}] Bookmap not found — jumping to DT...", THEME["fg_warning"])
-
-            # Wait for Bookmap Subscribe dialog close before touching clipboard for DT!
-            if bm_did_dialog and bm_hwnd and not bm_done and (not skip_browser or not skip_webull):
-                t_close = time.perf_counter()
-                while (time.perf_counter() - t_close) < 0.40 and self._has_bookmap_modal_popup(bm_hwnd):
-                    time.sleep(0.015)
-                if post_enter_elapsed < 0.08:
-                    time.sleep(0.08 - post_enter_elapsed)
-
-            bm_ms = int((time.perf_counter() - t_bm0) * 1000)
-            if skip_browser and skip_webull:
-                record_trace(f"BM_ONLY '{ticker}' ({source}) -> OK ({bm_ms}ms)")
-                self.set_status(f"BM Complete: {ticker} ({bm_ms}ms)", THEME["fg_success"])
-                self._schedule_async_clipboard_finalize(ticker, 0, "", 0.0, my_gen)
-                return
-
-        # ======================================================================
-        # STEP 2: DILUTIONTRACKER BROWSER (Wrong-Tab Guard + Same-Ticker Skip)
-        # ======================================================================
-        dt_status_note = ""
-        if not skip_browser:
-            t_dt0 = time.perf_counter()
-            tab_idx = _safe_int(self.config.get("pinned_tab_index"), 6, 1, 8)
-            step_lbl = "DT Only" if skip_bookmap else "Step 2/2"
-            self.set_status(f"[{ticker}] {step_lbl}: Browser Ctrl+{tab_idx}...", THEME["fg_warning"])
-
-            browser_hwnd = self._find_browser_hwnd(wins)
-            br_was_ic = bool(browser_hwnd and user32.IsIconic(browser_hwnd))
-            if not browser_hwnd or not focus_window_no_alt(browser_hwnd, max_attempts=14):
-                record_trace(f"DT_ABORT '{ticker}' ({source}) -> BROWSER_NOT_FOUND", level="ERROR")
-                self.set_status(f"[{ticker}] Browser window not found!", THEME["fg_error"])
-                self._schedule_async_clipboard_finalize(ticker, 0, "", 0.0, my_gen)
-                return
-
-            br_foc_ms = _safe_int(self.config.get("browser_focus_delay_ms"), 120, 20, 5000)
-            eff_br_settle = max(220, br_foc_ms + 100) if br_was_ic else max(55, br_foc_ms)
-            wait_for_stable_foreground(browser_hwnd, settle_ms=eff_br_settle, max_total_ms=850)
-            if int(user32.GetForegroundWindow() or 0) != browser_hwnd:
-                focus_window_no_alt(browser_hwnd, max_attempts=6)
-                time.sleep(0.05)
-            if int(user32.GetForegroundWindow() or 0) != browser_hwnd:
-                record_trace(f"DT_ABORT '{ticker}' ({source}) -> BROWSER_FOCUS_LOST_PRE_TAB", level="ERROR")
-                self.set_status(f"[{ticker}] Browser focus lost before Ctrl+{tab_idx}!", THEME["fg_error"])
-                self._schedule_async_clipboard_finalize(ticker, 0, "", 0.0, my_gen)
-                return
-
-            send_ctrl_key_guarded(str(tab_idx), hold_sec=0.028, expected_hwnd=browser_hwnd)
-            br_tab_cap = max(0.24, _safe_int(self.config.get("browser_tab_delay_ms"), 120, 20, 5000) / 1000.0)
-            dt_hint = str(self.config.get("dt_tab_title_hint") or "").strip().lower()
-
-            t_tab = time.perf_counter()
-            tab_title = get_window_text(browser_hwnd)
-            if dt_hint:
-                while (time.perf_counter() - t_tab) < br_tab_cap:
-                    tab_title = get_window_text(browser_hwnd)
-                    if dt_hint in tab_title.lower():
-                        break
-                    time.sleep(0.020)
-                else:
-                    tab_title = get_window_text(browser_hwnd)
-
-                if dt_hint not in tab_title.lower():
-                    if bool(self.config.get("dt_open_new_tab_if_missing", False)):
-                        if int(user32.GetForegroundWindow() or 0) != browser_hwnd:
-                            focus_window_no_alt(browser_hwnd, max_attempts=6)
-                        send_ctrl_key_guarded("t", hold_sec=0.028, expected_hwnd=browser_hwnd)
-                        time.sleep(0.14)
+                if bm_hwnd and focus_window_no_alt(bm_hwnd, max_attempts=14, respect_tos=owned_fg):
+                    owned_fg = True
+                    bm_foc_ms = _safe_int(self.config.get("bookmap_focus_delay_ms"), 220, 50, 5000)
+                    eff_bm_settle = max(300, bm_foc_ms + 100) if bm_was_ic else bm_foc_ms
+                    bm_stable = wait_for_stable_foreground(
+                        bm_hwnd, settle_ms=eff_bm_settle, max_total_ms=950, respect_tos=True
+                    )
+                    if not bm_stable and not self._is_bookmap_foreground(bm_hwnd, bm_pid):
+                        if not need_handoff:
+                            record_trace(f"BM_ONLY '{ticker}' ({source}) -> FOCUS_FAILED", level="ERROR")
+                            self.set_status(f"[{ticker}] Could not focus Bookmap!", THEME["fg_error"])
+                            return
                     else:
-                        record_trace(f"DT_ABORT '{ticker}' -> Ctrl+{tab_idx} (<non-DT browser tab>) missing hint {dt_hint!r}", level="WARN")
-                        self.set_status(f"Tab Ctrl+{tab_idx} isn't DilutionTracker — aborted!", THEME["fg_error"])
-                        self._schedule_async_clipboard_finalize(ticker, 0, "", 0.0, my_gen)
-                        return
-            else:
-                time.sleep(max(0.05, _safe_int(self.config.get("browser_tab_delay_ms"), 120) / 1000.0))
-                tab_title = get_window_text(browser_hwnd)
+                        my_gen = self._bump_clip_gen()
+                        write_clipboard_unicode(ticker, exclude_from_history=True)
 
-            # Same-ticker fast skip (case-sensitive match + >4.0s double-tap refresh bypass!)
-            last_nav = self._last_dt_nav_ts.get(ticker, 0.0)
-            if (
-                bool(self.config.get("dt_skip_if_same_ticker", True))
-                and matches_dilution_tracker_title_ticker(tab_title, ticker)
-                and (time.monotonic() - last_nav) > 4.0
-            ):
-                dt_status_note = " (DT cached)"
-            else:
-                if int(user32.GetForegroundWindow() or 0) != browser_hwnd:
-                    focus_window_no_alt(browser_hwnd, max_attempts=6)
-                    time.sleep(0.04)
-                if int(user32.GetForegroundWindow() or 0) != browser_hwnd:
-                    record_trace(f"DT_ABORT '{ticker}' ({source}) -> BROWSER_FOCUS_LOST_PRE_PASTE", level="ERROR")
-                    self.set_status(f"[{ticker}] Browser focus lost before URL paste!", THEME["fg_error"])
-                    self._schedule_async_clipboard_finalize(ticker, 0, "", 0.0, my_gen)
+                        if switch_bm and target_bm_norm and self._extract_bookmap_title_ticker(get_window_text(bm_hwnd)) == target_bm_norm:
+                            bm_done = True
+                        if not bm_done and switch_bm and target_bm_norm:
+                            approx_tabs, _ = self._sync_bookmap_log_state(bm_pid)
+                            if target_bm_norm in approx_tabs:
+                                self.set_status(f"[{ticker}] {bm_lbl}: Switching Bookmap tab...", THEME["fg_warning"])
+                                sw_ok, bm_hwnd = self._switch_bookmap_to_tab(bm_hwnd, bm_pid, ticker, approx_tabs, bm_lbl)
+                                if sw_ok:
+                                    bm_done = True
+
+                        if not bm_done:
+                            bm_did_dialog = True
+                            try:
+                                send_ctrl_key_guarded("t", hold_sec=0.035, expected_pid=bm_pid)
+                                bm_dlg_cap = max(0.10, _safe_int(self.config.get("bookmap_dialog_delay_ms"), 280, 50, 5000) / 1000.0)
+
+                                # Event-driven wait for Subscribe JDialog to open & own foreground + 45ms Swing JTextField floor
+                                t_op = time.perf_counter()
+                                dlg_ready = False
+                                while (time.perf_counter() - t_op) < bm_dlg_cap:
+                                    pop_h, pop_c, _ = get_enabled_popup_info(bm_hwnd)
+                                    fg_c = int(user32.GetForegroundWindow() or 0)
+                                    if pop_h and "dialog" in pop_c.lower() and fg_c == pop_h:
+                                        time.sleep(0.045)
+                                        dlg_ready = True
+                                        break
+                                    time.sleep(0.015)
+
+                                if not dlg_ready and not self._is_bookmap_foreground(bm_hwnd, bm_pid):
+                                    self.set_status(f"[{ticker}] Bookmap focus stolen — retrying Ctrl+T...", THEME["fg_warning"])
+                                    focus_window_no_alt(bm_hwnd, max_attempts=10, respect_tos=True)
+                                    wait_for_stable_foreground(bm_hwnd, settle_ms=160, max_total_ms=550, respect_tos=True)
+                                    send_ctrl_key_guarded("t", hold_sec=0.035, expected_pid=bm_pid)
+                                    time.sleep(bm_dlg_cap)
+
+                                if self._is_bookmap_foreground(bm_hwnd, bm_pid):
+                                    rc_bm = wintypes.RECT()
+                                    user32.GetWindowRect(bm_hwnd, ctypes.byref(rc_bm))
+                                    if self.config.get("bookmap_use_symbol_click", False):
+                                        rx, ry = _safe_int(self.config.get("bookmap_symbol_rel_x"), 0), _safe_int(self.config.get("bookmap_symbol_rel_y"), 0)
+                                        if rx or ry:
+                                            fg_now = int(user32.GetForegroundWindow() or bm_hwnd)
+                                            click_screen_point_safe(rc_bm.left + rx, rc_bm.top + ry, expected_hwnd=fg_now, restore_cursor=True)
+                                            time.sleep(0.04)
+
+                                    my_gen = self._bump_clip_gen()
+                                    write_clipboard_unicode(ticker, exclude_from_history=True)
+                                    time.sleep(0.020)
+                                    send_ctrl_key_guarded("a", hold_sec=0.028, expected_pid=bm_pid)
+                                    time.sleep(0.030)
+                                    send_ctrl_key_guarded("v", hold_sec=0.032, expected_pid=bm_pid)
+                                    time.sleep(0.060)
+
+                                    if self.config.get("bookmap_use_subscribe_click", False):
+                                        sx, sy = _safe_int(self.config.get("bookmap_subscribe_rel_x"), 0), _safe_int(self.config.get("bookmap_subscribe_rel_y"), 0)
+                                        if sx or sy:
+                                            fg_now = int(user32.GetForegroundWindow() or bm_hwnd)
+                                            click_screen_point_safe(rc_bm.left + sx, rc_bm.top + sy, expected_hwnd=fg_now, restore_cursor=True)
+                                            time.sleep(0.03)
+
+                                    if switch_bm:
+                                        self._sync_bookmap_log_state(bm_pid)
+                                    pre_add_seq = self._bm_add_seq
+                                    pre_alr_seq = self._bm_already_sub_seq
+                                    send_enter_reliable(hold_sec=0.035, expected_pid=bm_pid)
+                                    t_ent = time.perf_counter()
+                                    bm_ent_ts = t_ent
+
+                                    cap_cfg_sec = max(
+                                        0.35,
+                                        _safe_int(self.config.get("bookmap_post_subscribe_settle_cap_ms"), 750, 250, 3000) / 1000.0,
+                                    )
+                                    trans_cap = _safe_int(self.config.get("step_transition_delay_ms"), 250, 50, 5000) / 1000.0
+                                    poll_budget = 0.65 if not need_handoff else max(0.32, 0.08 + trans_cap)
+                                    added_in_log = False
+                                    bm_add_ms = -1
+                                    bm_flip_ms = -1
+
+                                    if switch_bm and target_bm_norm:
+                                        while (time.perf_counter() - t_ent) < poll_budget:
+                                            time.sleep(0.015)
+                                            if self._bookmap_active_title_matches(bm_hwnd, bm_pid, target_bm_norm):
+                                                bm_flip_ms = int((time.perf_counter() - t_ent) * 1000)
+                                                if need_handoff:
+                                                    time.sleep(0.085)
+                                                bm_done = True
+                                                break
+                                            if not added_in_log:
+                                                approx_after, log_ok = self._sync_bookmap_log_state(bm_pid)
+                                                if log_ok and self._bm_already_sub_seq > pre_alr_seq and self._bm_last_already_sub_sym == target_bm_norm:
+                                                    det_h = self._find_bookmap_chart_for_ticker(ticker)
+                                                    if det_h:
+                                                        focus_window_no_alt(det_h, max_attempts=8, respect_tos=True)
+                                                        bm_done = True
+                                                        break
+                                                    t_dlg = time.perf_counter()
+                                                    while (time.perf_counter() - t_dlg) < 0.35:
+                                                        if not self._has_bookmap_modal_popup(bm_hwnd):
+                                                            if int(user32.GetForegroundWindow() or 0) != bm_hwnd:
+                                                                focus_window_no_alt(bm_hwnd, max_attempts=6, respect_tos=True)
+                                                            if int(user32.GetForegroundWindow() or 0) == bm_hwnd:
+                                                                break
+                                                        time.sleep(0.020)
+                                                    if int(user32.GetForegroundWindow() or 0) == bm_hwnd:
+                                                        sw_p, bm_hwnd = self._switch_bookmap_to_tab(bm_hwnd, bm_pid, ticker, approx_after, bm_lbl)
+                                                        if sw_p:
+                                                            bm_done = True
+                                                    break
+                                                if log_ok and self._bm_add_seq > pre_add_seq and self._bm_last_added_sym == target_bm_norm:
+                                                    bm_add_ms = int((time.perf_counter() - t_ent) * 1000)
+                                                    if not need_handoff:
+                                                        break
+                                                    added_in_log = True
+                                                    poll_budget = max(poll_budget, cap_cfg_sec)
+                                            else:
+                                                fg_w = int(user32.GetForegroundWindow() or 0)
+                                                if fg_w and is_tos_process_hwnd(fg_w):
+                                                    raise TosForegroundError(f"Thinkorswim took foreground ({hex(fg_w)})")
+                                                if fg_w and fg_w != self._top_hwnd and not self._is_bookmap_foreground(bm_hwnd, bm_pid):
+                                                    break
+                                    else:
+                                        time.sleep(0.15 if need_handoff else 0.09)
+                                    if bm_add_ms >= 0 or bm_flip_ms >= 0:
+                                        bm_sub_diag = f" [bm_add={bm_add_ms}ms,bm_flip={bm_flip_ms}ms]"
+                                    post_enter_elapsed = time.perf_counter() - t_ent
+                                else:
+                                    record_trace(f"BOOKMAP '{ticker}' ({source}) -> FOCUS_LOST_CTRL_T", level="WARN")
+                                    self.set_status(f"[{ticker}] Bookmap focus lost during Ctrl+T", THEME["fg_warning"])
+                                    if not need_handoff:
+                                        return
+                            except FocusLostError as fe_bm:
+                                record_trace(
+                                    f"BOOKMAP '{ticker}' ({source}) -> FOCUS_LOST {self._describe_focus_thief(bm_hwnd)} ({fe_bm})",
+                                    level="WARN",
+                                )
+                                self.set_status(
+                                    f"[{ticker}] Bookmap focus lost — {'aborted' if not need_handoff else 'jumping to DT...'}",
+                                    THEME["fg_warning"],
+                                )
+                                if not need_handoff:
+                                    return
+                else:
+                    if not need_handoff:
+                        record_trace(f"BM_ONLY '{ticker}' ({source}) -> WINDOW_NOT_FOUND", level="ERROR")
+                        self.set_status(f"[{ticker}] Bookmap window not found!", THEME["fg_error"])
+                        return
+                    record_trace(f"BOOKMAP '{ticker}' ({source}) -> NOT_FOUND_SKIP_TO_DT", level="WARN")
+                    self.set_status(f"[{ticker}] Bookmap not found — jumping to DT...", THEME["fg_warning"])
+
+                # Wait for Bookmap Subscribe dialog close before touching clipboard for DT!
+                if bm_did_dialog and bm_hwnd and not bm_done and need_handoff:
+                    t_close = time.perf_counter()
+                    while (time.perf_counter() - t_close) < 0.40 and self._has_bookmap_modal_popup(bm_hwnd):
+                        time.sleep(0.015)
+                    if post_enter_elapsed < 0.08:
+                        time.sleep(0.08 - post_enter_elapsed)
+
+                bm_ms = int((time.perf_counter() - t_bm0) * 1000)
+                if not need_handoff:
+                    record_trace(f"BM_ONLY '{ticker}' ({source}) -> OK ({bm_ms}ms)")
+                    self.set_status(f"BM Complete: {ticker} ({bm_ms}ms)", THEME["fg_success"])
                     return
 
-                url_tmpl = self.config.get("dilution_tracker_url_template", "https://dilutiontracker.com/app/search/{ticker}")
-                target_url = url_tmpl.replace("{ticker}", ticker).replace("{staged_ticker}", ticker)
-                my_gen = self._bump_clip_gen()
-                write_clipboard_unicode(target_url, exclude_from_history=True)
+            # ==================================================================
+            # STEP 2: DILUTIONTRACKER BROWSER (Wrong-Tab Guard + Same-Ticker Skip)
+            # ==================================================================
+            dt_status_note = ""
+            if not skip_browser:
+                def _since_bm_sfx() -> str:
+                    if bm_ent_ts > 0.0:
+                        return f" since_bm_ent={int((time.perf_counter() - bm_ent_ts) * 1000)}ms{bm_sub_diag}"
+                    return ""
 
-                send_ctrl_key_guarded("l", hold_sec=0.028, expected_hwnd=browser_hwnd)
-                br_url_sec = max(0.04, _safe_int(self.config.get("browser_url_delay_ms"), 100, 20, 5000) / 1000.0)
-                time.sleep(br_url_sec)
+                t_dt0 = time.perf_counter()
+                tab_idx = _safe_int(self.config.get("pinned_tab_index"), 6, 1, 8)
+                step_lbl = "DT Only" if skip_bookmap else "Step 2/2"
+                self.set_status(f"[{ticker}] {step_lbl}: Browser Ctrl+{tab_idx}...", THEME["fg_warning"])
 
-                send_ctrl_key_guarded("v", hold_sec=0.028, expected_hwnd=browser_hwnd)
-                time.sleep(0.045)
-                send_enter_reliable(hold_sec=0.032, expected_hwnd=browser_hwnd)
-                dt_enter_ts = time.perf_counter()
-                dt_title_at_enter = tab_title
-                self._last_dt_nav_ts[ticker] = time.monotonic()
+                browser_hwnd = self._find_browser_hwnd(wins)
+                br_was_ic = bool(browser_hwnd and user32.IsIconic(browser_hwnd))
+                if not browser_hwnd or not focus_window_no_alt(browser_hwnd, max_attempts=14, respect_tos=owned_fg):
+                    record_trace(f"DT_ABORT '{ticker}' ({source}) -> BROWSER_NOT_FOUND", level="ERROR")
+                    self.set_status(f"[{ticker}] Browser window not found!", THEME["fg_error"])
+                    return
+                owned_fg = True
 
-            dt_ms = int((time.perf_counter() - t_dt0) * 1000)
+                br_foc_ms = _safe_int(self.config.get("browser_focus_delay_ms"), 120, 20, 5000)
+                eff_br_settle = max(220, br_foc_ms + 100) if br_was_ic else max(55, br_foc_ms)
+                wait_for_stable_foreground(browser_hwnd, settle_ms=eff_br_settle, max_total_ms=850, respect_tos=True)
+                if int(user32.GetForegroundWindow() or 0) != browser_hwnd:
+                    ok_rf, why_rf = self._refocus_browser_after_steal(browser_hwnd, bm_pid)
+                    if not ok_rf:
+                        lvl = "WARN" if why_rf == "USER_SWITCHED_WINDOW" else "ERROR"
+                        record_trace(
+                            f"DT_ABORT '{ticker}' ({source}) -> BROWSER_FOCUS_LOST_PRE_TAB ({why_rf}) {self._describe_focus_thief(browser_hwnd)}{_since_bm_sfx()}",
+                            level=lvl,
+                        )
+                        self.set_status(
+                            f"[{ticker}] Paused — switched window" if why_rf == "USER_SWITCHED_WINDOW" else f"[{ticker}] Browser focus lost before Ctrl+{tab_idx}!",
+                            THEME["fg_warning"] if why_rf == "USER_SWITCHED_WINDOW" else THEME["fg_error"],
+                        )
+                        return
 
-        # ======================================================================
-        # STEP 3: OPTIONAL WEBULL DESKTOP (ONLY WHEN MASTER ENABLED)
-        # ======================================================================
-        webull_on = bool(self.config.get("webull_enabled", False))
-        run_webull = webull_on and not skip_webull and (
-            (skip_bookmap and skip_browser) or (not skip_browser and bool(self.config.get("webull_include_in_deep_dive", True)))
-        )
-        wb_note = ""
-        if run_webull:
-            if dt_enter_ts > 0.0:
-                # Ensure Firefox/Chrome processed Ctrl+V BEFORE Webull overwrites clipboard with ticker!
-                while (time.perf_counter() - dt_enter_ts) < 0.35:
-                    if browser_hwnd and get_window_text(browser_hwnd) != dt_title_at_enter:
+                for attempt in range(3):
+                    try:
+                        send_ctrl_key_guarded(str(tab_idx), hold_sec=0.028, expected_hwnd=browser_hwnd)
                         break
-                    time.sleep(0.020)
-                if (time.perf_counter() - dt_enter_ts) < 0.28:
-                    time.sleep(0.28 - (time.perf_counter() - dt_enter_ts))
+                    except FocusLostError as fe_tab:
+                        thief_tab = self._describe_focus_thief(browser_hwnd)
+                        if attempt >= 2:
+                            record_trace(
+                                f"DT_ABORT '{ticker}' ({source}) -> Ctrl+{tab_idx} FOCUS_LOST {thief_tab}{_since_bm_sfx()} ({fe_tab})",
+                                level="ERROR",
+                            )
+                            self.set_status(f"[{ticker}] Browser lost focus on Ctrl+{tab_idx}!", THEME["fg_error"])
+                            return
+                        ok_rf, why_rf = self._refocus_browser_after_steal(browser_hwnd, bm_pid)
+                        if not ok_rf:
+                            lvl = "WARN" if why_rf == "USER_SWITCHED_WINDOW" else "ERROR"
+                            record_trace(
+                                f"DT_ABORT '{ticker}' ({source}) -> Ctrl+{tab_idx} {why_rf} {thief_tab}{_since_bm_sfx()} ({fe_tab})",
+                                level=lvl,
+                            )
+                            self.set_status(
+                                f"[{ticker}] Paused — switched window" if why_rf == "USER_SWITCHED_WINDOW" else f"[{ticker}] Browser lost focus on Ctrl+{tab_idx}!",
+                                THEME["fg_warning"] if why_rf == "USER_SWITCHED_WINDOW" else THEME["fg_error"],
+                            )
+                            return
+                        record_trace(
+                            f"DT_TAB_RETRY #{attempt + 1} '{ticker}' Ctrl+{tab_idx} {thief_tab}{_since_bm_sfx()} ({fe_tab})",
+                            level="WARN",
+                        )
 
-            t_wb0 = time.perf_counter()
-            self.set_status(f"[{ticker}] Sending to Webull...", THEME["fg_warning"])
-            my_gen = self._bump_clip_gen()
-            wb_res = push_ticker_to_webull(ticker, self.config, self.sidecar, all_windows=wins)
-            wb_ms = int((time.perf_counter() - t_wb0) * 1000)
-            if not wb_res.ok:
-                wb_note = f" | WB: {wb_res.message}"
+                br_tab_cap = max(0.24, _safe_int(self.config.get("browser_tab_delay_ms"), 120, 20, 5000) / 1000.0)
+                dt_hint = str(self.config.get("dt_tab_title_hint") or "").strip().lower()
+                opened_new_dt_tab = False
 
-        total_ms = int((time.perf_counter() - t_start) * 1000)
-        parts = []
-        if not skip_bookmap:
-            parts.append(f"BM={bm_ms}ms")
-        if not skip_browser:
-            parts.append(f"DT={dt_ms}ms")
-        if run_webull:
-            parts.append(f"WB={wb_ms}ms")
-        record_trace(f"DEEP_DIVE '{ticker}' ({source}) -> OK ({', '.join(parts)}, total={total_ms}ms){wb_note}")
+                t_tab = time.perf_counter()
+                tab_title = get_window_text(browser_hwnd)
+                if dt_hint:
+                    while (time.perf_counter() - t_tab) < br_tab_cap:
+                        tab_title = get_window_text(browser_hwnd)
+                        if dt_hint in tab_title.lower():
+                            break
+                        time.sleep(0.020)
+                    else:
+                        tab_title = get_window_text(browser_hwnd)
 
-        if skip_bookmap and skip_browser and run_webull:
-            self.set_status(f"Webull Loaded: {ticker} ({wb_ms}ms)" if not wb_note else wb_note.strip(" |"),
-                            THEME["fg_success"] if not wb_note else THEME["fg_warning"])
-        elif skip_bookmap:
-            self.set_status(f"DT Complete: {ticker}{dt_status_note} ({dt_ms}ms)", THEME["fg_success"])
-        else:
-            self.set_status(f"Deep-Dive: {ticker}{dt_status_note} ({total_ms}ms){wb_note}", THEME["fg_success"])
+                    if dt_hint not in tab_title.lower():
+                        if bool(self.config.get("dt_open_new_tab_if_missing", False)):
+                            if int(user32.GetForegroundWindow() or 0) != browser_hwnd:
+                                ok_rf, why_rf = self._refocus_browser_after_steal(browser_hwnd, bm_pid)
+                                if not ok_rf:
+                                    lvl = "WARN" if why_rf == "USER_SWITCHED_WINDOW" else "ERROR"
+                                    record_trace(
+                                        f"DT_ABORT '{ticker}' ({source}) -> DT_NEWTAB_{why_rf} {self._describe_focus_thief(browser_hwnd)}{_since_bm_sfx()}",
+                                        level=lvl,
+                                    )
+                                    self.set_status(
+                                        f"[{ticker}] Paused — switched window" if why_rf == "USER_SWITCHED_WINDOW" else f"[{ticker}] Browser lost focus before Ctrl+T!",
+                                        THEME["fg_warning"] if why_rf == "USER_SWITCHED_WINDOW" else THEME["fg_error"],
+                                    )
+                                    return
+                            for attempt in range(3):
+                                try:
+                                    send_ctrl_key_guarded("t", hold_sec=0.028, expected_hwnd=browser_hwnd)
+                                    break
+                                except FocusLostError as fe_nt:
+                                    thief_nt = self._describe_focus_thief(browser_hwnd)
+                                    if attempt >= 2:
+                                        record_trace(
+                                            f"DT_ABORT '{ticker}' ({source}) -> Ctrl+T FOCUS_LOST {thief_nt}{_since_bm_sfx()} ({fe_nt})",
+                                            level="ERROR",
+                                        )
+                                        self.set_status(f"[{ticker}] Browser lost focus on Ctrl+T!", THEME["fg_error"])
+                                        return
+                                    ok_rf, why_rf = self._refocus_browser_after_steal(browser_hwnd, bm_pid)
+                                    if not ok_rf:
+                                        lvl = "WARN" if why_rf == "USER_SWITCHED_WINDOW" else "ERROR"
+                                        record_trace(
+                                            f"DT_ABORT '{ticker}' ({source}) -> Ctrl+T {why_rf} {thief_nt}{_since_bm_sfx()} ({fe_nt})",
+                                            level=lvl,
+                                        )
+                                        self.set_status(
+                                            f"[{ticker}] Paused — switched window" if why_rf == "USER_SWITCHED_WINDOW" else f"[{ticker}] Browser lost focus on Ctrl+T!",
+                                            THEME["fg_warning"] if why_rf == "USER_SWITCHED_WINDOW" else THEME["fg_error"],
+                                        )
+                                        return
+                                    record_trace(
+                                        f"DT_NEWTAB_RETRY #{attempt + 1} '{ticker}' Ctrl+T {thief_nt}{_since_bm_sfx()} ({fe_nt})",
+                                        level="WARN",
+                                    )
+                            opened_new_dt_tab = True
+                            time.sleep(0.14)
+                        else:
+                            record_trace(f"DT_ABORT '{ticker}' -> Ctrl+{tab_idx} (<non-DT browser tab>) missing hint {dt_hint!r}", level="WARN")
+                            self.set_status(f"Tab Ctrl+{tab_idx} isn't DilutionTracker — aborted!", THEME["fg_error"])
+                            return
+                else:
+                    time.sleep(max(0.05, _safe_int(self.config.get("browser_tab_delay_ms"), 120) / 1000.0))
+                    tab_title = get_window_text(browser_hwnd)
 
-        self._schedule_async_clipboard_finalize(ticker, browser_hwnd, dt_title_at_enter, dt_enter_ts, my_gen)
+                # Same-ticker fast skip (case-sensitive match + >4.0s double-tap refresh bypass!)
+                last_nav = self._last_dt_nav_ts.get(ticker, 0.0)
+                if (
+                    bool(self.config.get("dt_skip_if_same_ticker", True))
+                    and matches_dilution_tracker_title_ticker(tab_title, ticker)
+                    and (time.monotonic() - last_nav) > 4.0
+                ):
+                    dt_status_note = " (DT cached)"
+                else:
+                    if int(user32.GetForegroundWindow() or 0) != browser_hwnd:
+                        ok_rf, why_rf = self._refocus_browser_after_steal(browser_hwnd, bm_pid)
+                        if not ok_rf:
+                            lvl = "WARN" if why_rf == "USER_SWITCHED_WINDOW" else "ERROR"
+                            record_trace(
+                                f"DT_ABORT '{ticker}' ({source}) -> BROWSER_FOCUS_LOST_PRE_PASTE ({why_rf}) {self._describe_focus_thief(browser_hwnd)}{_since_bm_sfx()}",
+                                level=lvl,
+                            )
+                            self.set_status(
+                                f"[{ticker}] Paused — switched window" if why_rf == "USER_SWITCHED_WINDOW" else f"[{ticker}] Browser focus lost before URL paste!",
+                                THEME["fg_warning"] if why_rf == "USER_SWITCHED_WINDOW" else THEME["fg_error"],
+                            )
+                            return
+
+                    url_tmpl = self.config.get("dilution_tracker_url_template", "https://dilutiontracker.com/app/search/{ticker}")
+                    target_url = url_tmpl.replace("{ticker}", ticker).replace("{staged_ticker}", ticker)
+                    my_gen = self._bump_clip_gen()
+                    write_clipboard_unicode(target_url, exclude_from_history=True)
+                    br_url_sec = max(0.04, _safe_int(self.config.get("browser_url_delay_ms"), 100, 20, 5000) / 1000.0)
+
+                    def _send_dt_url_paste_once() -> None:
+                        send_ctrl_key_guarded("l", hold_sec=0.028, expected_hwnd=browser_hwnd)
+                        time.sleep(br_url_sec)
+                        send_ctrl_key_guarded("v", hold_sec=0.028, expected_hwnd=browser_hwnd)
+                        time.sleep(0.045)
+                        send_enter_reliable(hold_sec=0.032, expected_hwnd=browser_hwnd)
+
+                    for attempt in range(3):
+                        try:
+                            _send_dt_url_paste_once()
+                            break
+                        except FocusLostError as fe_paste:
+                            thief_paste = self._describe_focus_thief(browser_hwnd)
+                            if attempt >= 2:
+                                record_trace(
+                                    f"DT_ABORT '{ticker}' ({source}) -> DT_PASTE_FOCUS_LOST_RETRY {thief_paste}{_since_bm_sfx()} ({fe_paste})",
+                                    level="ERROR",
+                                )
+                                self.set_status(f"[{ticker}] Browser lost focus on URL paste!", THEME["fg_error"])
+                                return
+                            ok_rf, why_rf = self._refocus_browser_after_steal(browser_hwnd, bm_pid)
+                            if not ok_rf:
+                                lvl = "WARN" if why_rf == "USER_SWITCHED_WINDOW" else "ERROR"
+                                record_trace(
+                                    f"DT_ABORT '{ticker}' ({source}) -> DT_PASTE_{why_rf} {thief_paste}{_since_bm_sfx()} ({fe_paste})",
+                                    level=lvl,
+                                )
+                                self.set_status(
+                                    f"[{ticker}] Paused — switched window" if why_rf == "USER_SWITCHED_WINDOW" else f"[{ticker}] Browser lost focus before URL retry!",
+                                    THEME["fg_warning"] if why_rf == "USER_SWITCHED_WINDOW" else THEME["fg_error"],
+                                )
+                                return
+                            if dt_hint and not opened_new_dt_tab:
+                                tab_title = get_window_text(browser_hwnd)
+                                if dt_hint not in tab_title.lower():
+                                    record_trace(
+                                        f"DT_ABORT '{ticker}' ({source}) -> DT_TAB_CHANGED_AFTER_RETRY missing hint {dt_hint!r}",
+                                        level="WARN",
+                                    )
+                                    self.set_status(f"[{ticker}] Browser tab changed after focus retry — aborted!", THEME["fg_error"])
+                                    return
+                            record_trace(
+                                f"DT_PASTE_RETRY #{attempt + 1} '{ticker}' {thief_paste}{_since_bm_sfx()} ({fe_paste})",
+                                level="WARN",
+                            )
+                            my_gen = self._bump_clip_gen()
+                            write_clipboard_unicode(target_url, exclude_from_history=True)
+
+                    dt_enter_ts = time.perf_counter()
+                    dt_title_at_enter = tab_title
+                    self._last_dt_nav_ts[ticker] = time.monotonic()
+
+                dt_ms = int((time.perf_counter() - t_dt0) * 1000)
+
+            # ==================================================================
+            # STEP 3: OPTIONAL WEBULL DESKTOP (ONLY WHEN MASTER ENABLED)
+            # ==================================================================
+            webull_on = bool(self.config.get("webull_enabled", False))
+            run_webull = webull_on and not skip_webull and (
+                (skip_bookmap and skip_browser) or (not skip_browser and bool(self.config.get("webull_include_in_deep_dive", True)))
+            )
+            wb_note = ""
+            if run_webull:
+                if dt_enter_ts > 0.0:
+                    # Ensure Firefox/Chrome processed Ctrl+V BEFORE Webull overwrites clipboard with ticker!
+                    while (time.perf_counter() - dt_enter_ts) < 0.35:
+                        if browser_hwnd and get_window_text(browser_hwnd) != dt_title_at_enter:
+                            break
+                        time.sleep(0.020)
+                    if (time.perf_counter() - dt_enter_ts) < 0.28:
+                        time.sleep(0.28 - (time.perf_counter() - dt_enter_ts))
+
+                t_wb0 = time.perf_counter()
+                self.set_status(f"[{ticker}] Sending to Webull...", THEME["fg_warning"])
+                my_gen = self._bump_clip_gen()
+                wb_res = push_ticker_to_webull(ticker, self.config, self.sidecar, all_windows=wins)
+                wb_ms = int((time.perf_counter() - t_wb0) * 1000)
+                if not wb_res.ok:
+                    wb_note = f" | WB: {wb_res.message}"
+
+            total_ms = int((time.perf_counter() - t_start) * 1000)
+            parts = []
+            if not skip_bookmap:
+                parts.append(f"BM={bm_ms}ms")
+            if not skip_browser:
+                parts.append(f"DT={dt_ms}ms")
+            if run_webull:
+                parts.append(f"WB={wb_ms}ms")
+            record_trace(f"DEEP_DIVE '{ticker}' ({source}) -> OK ({', '.join(parts)}, total={total_ms}ms){wb_note}")
+
+            if skip_bookmap and skip_browser and run_webull:
+                self.set_status(
+                    f"Webull Loaded: {ticker} ({wb_ms}ms)" if not wb_note else wb_note.strip(" |"),
+                    THEME["fg_success"] if not wb_note else THEME["fg_warning"],
+                )
+            elif skip_bookmap:
+                self.set_status(f"DT Complete: {ticker}{dt_status_note} ({dt_ms}ms)", THEME["fg_success"])
+            else:
+                self.set_status(f"Deep-Dive: {ticker}{dt_status_note} ({total_ms}ms){wb_note}", THEME["fg_success"])
+        except TosForegroundError as tos_fe:
+            fg_tos = int(user32.GetForegroundWindow() or 0)
+            elapsed_abort_ms = int((time.perf_counter() - t_start) * 1000)
+            same_snap = bool(src_hwnd and fg_tos == src_hwnd)
+            thief_tos = self._describe_focus_thief(browser_hwnd or bm_hwnd)
+            record_trace(
+                f"SAFE_ABORT '{ticker}' ({source}) -> TOS_TOOK_FOREGROUND elapsed={elapsed_abort_ms}ms same_snap={same_snap} {thief_tos} ({tos_fe})",
+                level="WARN",
+            )
+            self.set_status(f"[{ticker}] Paused — TOS took focus", THEME["fg_warning"])
+            return
+        finally:
+            try:
+                self._schedule_async_clipboard_finalize(
+                    ticker,
+                    browser_hwnd if dt_enter_ts > 0.0 else 0,
+                    dt_title_at_enter,
+                    dt_enter_ts,
+                    my_gen,
+                )
+            except Exception:
+                pass
 
     # --------------------------------------------------------------------------
     # Clean Shutdown
@@ -3063,6 +4176,14 @@ class TickerAutomationApp:
     def on_close(self) -> None:
         self._closing = True
         self._diag_wake.set()
+        for attr in ("_entry_poll_after_id", "_warmup_after_id", "_diag_init_after_id"):
+            aid = getattr(self, attr, None)
+            if aid is not None:
+                try:
+                    self.root.after_cancel(aid)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
         try:
             self.config["window_x"] = self.root.winfo_x()
             self.config["window_y"] = self.root.winfo_y()

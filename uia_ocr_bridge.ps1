@@ -143,7 +143,42 @@ function Get-ElementSummary($el) {
     }
 }
 
-function Run-OcrOnBitmap([System.Drawing.Bitmap]$bmp, [double]$scaleFactor, [System.Diagnostics.Stopwatch]$sw, [int]$deadlineMs) {
+function Get-ModeInsetColor([System.Drawing.Bitmap]$bmp) {
+    $w = $bmp.Width
+    $h = $bmp.Height
+    $xs = @(
+        [Math]::Min($w - 1, [Math]::Max(0, 14)),
+        [Math]::Min($w - 1, [int]($w * 0.45)),
+        [Math]::Max(0, $w - 12)
+    )
+    $ys = @(
+        [Math]::Min($h - 1, [Math]::Max(0, 6)),
+        [Math]::Min($h - 1, [int]($h * 0.35)),
+        [Math]::Min($h - 1, [int]($h * 0.70)),
+        [Math]::Max(0, $h - 8)
+    )
+    $counts = @{}
+    $bestCnt = -1
+    $bestCol = [System.Drawing.Color]::FromArgb(255, 18, 18, 20)
+    foreach ($px in $xs) {
+        foreach ($py in $ys) {
+            $c = $bmp.GetPixel($px, $py)
+            $qr = [int]($c.R / 8) * 8
+            $qg = [int]($c.G / 8) * 8
+            $qb = [int]($c.B / 8) * 8
+            $k = "$qr,$qg,$qb"
+            $cur = if ($counts.ContainsKey($k)) { [int]$counts[$k] + 1 } else { 1 }
+            $counts[$k] = $cur
+            if ($cur -gt $bestCnt) {
+                $bestCnt = $cur
+                $bestCol = [System.Drawing.Color]::FromArgb(255, [int]$c.R, [int]$c.G, [int]$c.B)
+            }
+        }
+    }
+    return $bestCol
+}
+
+function Run-OcrOnBitmap([System.Drawing.Bitmap]$bmp, [double]$scaleFactor, [int]$padPx, [System.Diagnostics.Stopwatch]$sw, [int]$deadlineMs) {
     $ms = New-Object System.IO.MemoryStream
     try {
         $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp)
@@ -179,8 +214,8 @@ function Run-OcrOnBitmap([System.Drawing.Bitmap]$bmp, [double]$scaleFactor, [Sys
                             line_idx = $li
                             word_idx = $wi
                             rect     = @(
-                                [math]::Round(($br.X / $scaleFactor), 1),
-                                [math]::Round(($br.Y / $scaleFactor), 1),
+                                [math]::Max(0.0, [math]::Round((($br.X - $padPx) / $scaleFactor), 1)),
+                                [math]::Max(0.0, [math]::Round((($br.Y - $padPx) / $scaleFactor), 1)),
                                 [math]::Round(($br.Width / $scaleFactor), 1),
                                 [math]::Round(($br.Height / $scaleFactor), 1)
                             )
@@ -205,16 +240,17 @@ function Run-OcrOnBitmap([System.Drawing.Bitmap]$bmp, [double]$scaleFactor, [Sys
     }
 }
 
-function Capture-And-Ocr([int]$x, [int]$y, [int]$w, [int]$h, [int]$reqScale, [string]$mode, [int]$deadlineMs = 2200) {
+function Capture-And-Ocr([int]$x, [int]$y, [int]$w, [int]$h, [int]$reqScale, [string]$mode, [int]$deadlineMs = 2200, [int]$reqPad = 0) {
     if (-not $ocrReady -or $w -lt 8 -or $h -lt 8) {
         return @{ ok = $false; error = "OCR unavailable or invalid rect" }
     }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $pad = if ($reqPad -ge 0 -and $reqPad -le 48) { $reqPad } else { 0 }
     $scale = if ($reqScale -ge 1 -and $reqScale -le 3) { $reqScale } else { 3 }
-    while ($scale -gt 1 -and (($w * $scale) -gt $ocrMaxDim -or ($h * $scale) -gt $ocrMaxDim)) {
+    while ($scale -gt 1 -and ((($w * $scale) + ($pad * 2)) -gt $ocrMaxDim -or (($h * $scale) + ($pad * 2)) -gt $ocrMaxDim)) {
         $scale -= 1
     }
-    if ($w -gt $ocrMaxDim -or $h -gt $ocrMaxDim) {
+    if ((($w * $scale) + ($pad * 2)) -gt $ocrMaxDim -or (($h * $scale) + ($pad * 2)) -gt $ocrMaxDim) {
         return @{ ok = $false; error = "Rect exceeds OcrEngine.MaxImageDimension ($ocrMaxDim)" }
     }
 
@@ -230,23 +266,33 @@ function Capture-And-Ocr([int]$x, [int]$y, [int]$w, [int]$h, [int]$reqScale, [st
         }
 
         $workBmp = $srcBmp
-        if ($scale -gt 1) {
-            $upBmp = New-Object System.Drawing.Bitmap(($w * $scale), ($h * $scale), [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $appliedPad = 0
+        if ($scale -gt 1 -or $pad -gt 0) {
+            $dstW = ($w * $scale) + ($pad * 2)
+            $dstH = ($h * $scale) + ($pad * 2)
+            $upBmp = New-Object System.Drawing.Bitmap($dstW, $dstH, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+            $bgCol = if ($pad -gt 0) { Get-ModeInsetColor $srcBmp } else { [System.Drawing.Color]::Black }
             $gUp = [System.Drawing.Graphics]::FromImage($upBmp)
+            $iaUp = New-Object System.Drawing.Imaging.ImageAttributes
             try {
+                if ($pad -gt 0) { $gUp.Clear($bgCol) }
+                $iaUp.SetWrapMode([System.Drawing.Drawing2D.WrapMode]::TileFlipXY)
                 $gUp.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-                $gUp.DrawImage($srcBmp, 0, 0, ($w * $scale), ($h * $scale))
+                $destUp = New-Object System.Drawing.Rectangle($pad, $pad, ($w * $scale), ($h * $scale))
+                $gUp.DrawImage($srcBmp, $destUp, 0, 0, $w, $h, [System.Drawing.GraphicsUnit]::Pixel, $iaUp)
             } finally {
                 $gUp.Dispose()
+                $iaUp.Dispose()
             }
             $workBmp = $upBmp
+            $appliedPad = $pad
         }
 
         $txtNorm = ""
         $wdsNorm = @()
         $chrNorm = @()
         if ($mode -ne "inverted") {
-            $resNormal = Run-OcrOnBitmap $workBmp ([double]$scale) $sw $deadlineMs
+            $resNormal = Run-OcrOnBitmap $workBmp ([double]$scale) $appliedPad $sw $deadlineMs
             $txtNorm = [string]$resNormal.text
             $wdsNorm = $resNormal.words
             $chrNorm = $resNormal.chrome_lines
@@ -272,7 +318,7 @@ function Capture-And-Ocr([int]$x, [int]$y, [int]$w, [int]$h, [int]$reqScale, [st
                 $gInv.Dispose()
                 $ia.Dispose()
             }
-            $resInverted = Run-OcrOnBitmap $invBmp ([double]$scale) $sw $deadlineMs
+            $resInverted = Run-OcrOnBitmap $invBmp ([double]$scale) $appliedPad $sw $deadlineMs
             $txtInv = [string]$resInverted.text
             $wdsInv = $resInverted.words
             $chrInv = $resInverted.chrome_lines
@@ -283,6 +329,7 @@ function Capture-And-Ocr([int]$x, [int]$y, [int]$w, [int]$h, [int]$reqScale, [st
             crop_w          = $w
             crop_h          = $h
             scale_used      = $scale
+            pad_used        = $appliedPad
             text_normal     = $txtNorm
             words_normal    = $wdsNorm
             chrome_normal   = $chrNorm
@@ -336,7 +383,8 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             $sc = if ($null -ne $req.scale) { [int]$req.scale } else { 3 }
             $md = if ($null -ne $req.mode -and [string]$req.mode -ne "") { [string]$req.mode } else { "both" }
             $dlMs = if ($null -ne $req.deadline_ms) { [int]$req.deadline_ms } else { 2200 }
-            $resp = Capture-And-Ocr ([int]$req.x) ([int]$req.y) ([int]$req.w) ([int]$req.h) $sc $md $dlMs
+            $pd = if ($null -ne $req.pad) { [int]$req.pad } else { 0 }
+            $resp = Capture-And-Ocr ([int]$req.x) ([int]$req.y) ([int]$req.w) ([int]$req.h) $sc $md $dlMs $pd
         } else {
             $resp = @{ ok = $false; error = "Unknown cmd: $cmd" }
         }

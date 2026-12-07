@@ -1,20 +1,25 @@
-# TI Ticker Deep-Dive Automation (`v3.0`)
+# TI Ticker Deep-Dive Automation (`v3.1`)
 
-A lightweight, always-on-top dark-mode Windows utility (`339x109` main bar) that links **Trade-Ideas Pro**, **Thinkorswim** (Main chart + multi-chart Flexible Grid thumbnails), **Bookmap**, and **DilutionTracker** (plus optional **Webull Desktop**).
+A lightweight, always-on-top dark-mode Windows utility (`339x109` main bar) that links **Trade-Ideas Pro**, **Thinkorswim** (Main chart, multi-chart Flexible Grid thumbnails, & `Daily` sidebar Watchlist), **Bookmap**, and **DilutionTracker** (plus optional **Webull Desktop**).
 
 ---
 
-## Key Features (`v3.0`)
+## Key Features (`v3.1`)
 
 - **Silent Ticker Staging (`TI LINK:`):**
   - Native Win32 `Edit` box targetable by Trade-Ideas External Linking (`Crosshairs`).
   - Single-clicking any ticker in Trade-Ideas silently stages `Staged: XXXX` with zero Windows system beep.
   - Also supports clicking the `TI LINK:` box (or focusing the bar and typing) to type/paste any ticker manually.
-  - **Right-click `Staged: XXXX`** to access your **10 most recent tickers** (1-click Deep-Dive, Stage Only, Bookmap Only, or Move to Main TOS).
+  - **Right-click `Staged: XXXX`** for your **10 most recent tickers** plus **Morning Prep (`Sync Pending → Daily Watchlist`, `Copy Pending Tickers`, `Pending Ledger`, & `Clear All 8 Thumbnails`)**.
 
-- **Zero-Click TOS Thumbnail Hover Deep-Dive (`Alt+Q` or Macro Key `F13`–`F24`):**
+- **Zero-Click TOS Thumbnail Hover Deep-Dive (`Alt+Q`) & Bookmap Only (`Alt+W`):**
   - Hover your mouse over **any chart tile on your Thinkorswim Flexible Grid** (or detached single chart) and press **`Alt+Q`** -> instantly resolves the symbol with **zero clicks and zero keystrokes to Thinkorswim**, stages it, and launches **Bookmap + DilutionTracker** (leaving `Main@thinkorswim` untouched!).
+  - Press **`Alt+W`** (rebindable in `⚙`) on any hovered/focused TOS tile to open **only Bookmap** — leaving DilutionTracker and `Main@thinkorswim` untouched (or using `Staged:` outside TOS).
   - Supports clearing unused Flexible Grid slots to `0` (`0, SPRC, INHD, ...`) without losing grid alignment, with `0.05ms` slot projection and targeted header-crop OCR fallback.
+
+- **Passive 8-Thumbnail Ledger & Morning Prep (`Right-Click Staged:`):**
+  - Passively records every equity symbol placed on or overwritten in your 8-chart thumbnail grid (`thumbnail_ledger.json`) with zero mouse/focus interruption during trading hours.
+  - One-click Morning Prep (after calibrating **`🎯 Pick Thumb #1`** and **`🎯 Pick Watchlist`** in **`⚙`**) appends pending tickers one-by-one into your Red-1 linked `Daily` Watchlist with pre-`Enter` `Ctrl+Insert` verification, then clears all 8 thumbnails with `'0' + Enter`.
 
 - **Move to Main TOS (`Alt+M` or Macro Key `F13`–`F24`):**
   - Hover a TOS thumbnail tile (or use your staged ticker when outside grids) and press **`Alt+M`** to safely push that symbol into your calibrated **`Main@thinkorswim`** symbol box (ding-free, readback-verified, zero `Ctrl+<letter>`).

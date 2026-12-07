@@ -1,13 +1,14 @@
 """
 Pure-Win32 Engine, Zero-Click TOS Grid Tracker, Hardware-Guarded Push & Hotkey Manager
 ======================================================================================
-Clean modular engine for TI Ticker Deep-Dive v3.0.
+Clean modular engine for TI Ticker Deep-Dive v3.1.
 
 CRITICAL LIVE-TRADING & WIN32 INVARIANTS ENFORCED HERE:
 1. Private `ctypes.WinDLL(..., use_last_error=True)` handles ONLY — never mutate `ctypes.windll`.
 2. Call `enable_per_monitor_dpi_awareness()` once BEFORE `tk.Tk()` is created.
-3. NEVER send `Ctrl+<letter>` or `Ctrl+Shift+<letter>` when Thinkorswim (`thinkorswim.exe`)
-   owns foreground (guarded at `send_ctrl_vk_guarded` / `send_ctrl_key_guarded`).
+3. NEVER send `Ctrl+<letter>` or `Ctrl+Shift+<letter>` or `VK_DELETE` when Thinkorswim (`thinkorswim.exe`)
+   owns foreground (guarded at `send_ctrl_vk_guarded`, `send_ctrl_key_guarded`,
+   `send_vk_tap_atomic`, and `send_vk_chord_atomic`).
    NEVER allow raw letter chords in `send_vk_chord_atomic`.
 4. NEVER send `VK_MENU` (`Alt`) when focusing windows (`focus_window_no_alt` uses unassigned
    `0x0E` key-up) or masking `RegisterHotKey` `Alt` triggers (`tap_menu_mask_vk_if_held`
@@ -190,6 +191,8 @@ MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
 MOUSEEVENTF_RIGHTDOWN = 0x0008
 MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_WHEEL = 0x0800
+WHEEL_DELTA = 120
 
 KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
@@ -1854,29 +1857,50 @@ def _force_focus_once(hwnd: int) -> bool:
     return bool(user32.GetForegroundWindow() == hwnd and not user32.IsIconic(hwnd))
 
 
-def focus_window_no_alt(hwnd: int, max_attempts: int = 12) -> bool:
+def focus_window_no_alt(hwnd: int, max_attempts: int = 12, *, respect_tos: bool = False) -> bool:
     for i in range(max_attempts):
+        if respect_tos:
+            fg_chk = int(user32.GetForegroundWindow() or 0)
+            if fg_chk and fg_chk != hwnd and is_tos_process_hwnd(fg_chk):
+                raise TosForegroundError(f"Thinkorswim took foreground ({hex(fg_chk)})")
         if _force_focus_once(hwnd):
             return True
         time.sleep(0.025 + i * 0.008)
+    if respect_tos:
+        fg_end = int(user32.GetForegroundWindow() or 0)
+        if fg_end and fg_end != hwnd and is_tos_process_hwnd(fg_end):
+            raise TosForegroundError(f"Thinkorswim took foreground ({hex(fg_end)})")
     return bool(user32.GetForegroundWindow() == hwnd and not user32.IsIconic(hwnd))
 
 
-def wait_for_stable_foreground(hwnd: int, settle_ms: int = 90, max_total_ms: int = 650) -> bool:
+def wait_for_stable_foreground(
+    hwnd: int,
+    settle_ms: int = 90,
+    max_total_ms: int = 650,
+    *,
+    respect_tos: bool = False,
+) -> bool:
     t0 = time.perf_counter()
     stable_since = None
     req_sec = max(0.02, settle_ms / 1000.0)
     budget_sec = max(req_sec + 0.05, max_total_ms / 1000.0)
     while (time.perf_counter() - t0) < budget_sec:
-        if user32.GetForegroundWindow() == hwnd and not user32.IsIconic(hwnd):
+        fg_cur = int(user32.GetForegroundWindow() or 0)
+        if fg_cur == hwnd and not user32.IsIconic(hwnd):
             if stable_since is None:
                 stable_since = time.perf_counter()
             elif (time.perf_counter() - stable_since) >= req_sec:
                 return True
         else:
+            if respect_tos and fg_cur and fg_cur != hwnd and is_tos_process_hwnd(fg_cur):
+                raise TosForegroundError(f"Thinkorswim took foreground ({hex(fg_cur)})")
             stable_since = None
             _force_focus_once(hwnd)
         time.sleep(0.015)
+    if respect_tos:
+        fg_end = int(user32.GetForegroundWindow() or 0)
+        if fg_end and fg_end != hwnd and is_tos_process_hwnd(fg_end):
+            raise TosForegroundError(f"Thinkorswim took foreground ({hex(fg_end)})")
     return bool(user32.GetForegroundWindow() == hwnd and not user32.IsIconic(hwnd))
 
 
@@ -1962,6 +1986,11 @@ def wait_for_input_settled(
 # 6. ATOMIC SENDINPUT ENGINE & STRICT TOS FOREGROUND SAFETY GUARD
 # ==============================================================================
 class FocusLostError(RuntimeError):
+    pass
+
+
+class TosForegroundError(RuntimeError):
+    """Raised when Thinkorswim owns or steals foreground before a guarded action."""
     pass
 
 
@@ -2063,6 +2092,21 @@ def _verify_expected_foreground(
     raise FocusLostError(f"Foreground left target window before {label}")
 
 
+_last_synthetic_esc_ts: float = 0.0
+
+
+def is_user_escape_pressed() -> bool:
+    """Returns True iff physical Esc is currently held down AND no synthetic VK_ESCAPE
+    was injected by our own automation within the last 150ms."""
+    if (user32.GetAsyncKeyState(VK_ESCAPE) & 0x8000) == 0:
+        return False
+    return (time.perf_counter() - _last_synthetic_esc_ts) > 0.15
+
+
+def _is_morning_canceled(cancel_check) -> bool:
+    return (callable(cancel_check) and bool(cancel_check())) or is_user_escape_pressed()
+
+
 def send_vk_tap_atomic(
     vk: int,
     extended: bool = False,
@@ -2070,14 +2114,25 @@ def send_vk_tap_atomic(
     label: str = "key",
     allow_popup_ctx: tuple[int, set[int], int, int] | None = None,
 ) -> float:
+    global _last_synthetic_esc_ts
     _verify_expected_foreground(expected_hwnd, label, allow_popup_ctx=allow_popup_ctx)
     fg = int(user32.GetForegroundWindow() or 0)
+    if vk == VK_DELETE and fg and is_tos_process_hwnd(fg):
+        _report_error(f"Safety guard blocked VK_DELETE tap on TOS {hex(fg)}")
+        raise RuntimeError("Blocked VK_DELETE: Thinkorswim owns foreground")
     _emit_audit(label, vk, (), fg)
     arr = (INPUT * 2)(
         _make_key_input(vk, key_up=False, extended=extended),
         _make_key_input(vk, key_up=True, extended=extended),
     )
-    sent = int(user32.SendInput(2, arr, ctypes.sizeof(INPUT)))
+    if vk == VK_ESCAPE:
+        _last_synthetic_esc_ts = time.perf_counter()
+        try:
+            sent = int(user32.SendInput(2, arr, ctypes.sizeof(INPUT)))
+        finally:
+            _last_synthetic_esc_ts = time.perf_counter()
+    else:
+        sent = int(user32.SendInput(2, arr, ctypes.sizeof(INPUT)))
     if sent != 2:
         raise RuntimeError(f"SendInput failed for {label} (sent={sent}/2)")
     return time.perf_counter()
@@ -2099,6 +2154,9 @@ def send_vk_chord_atomic(
         raise ValueError(f"Refusing modifier chord with disallowed VK={hex(key_vk)}")
     _verify_expected_foreground(expected_hwnd, label, allow_popup_ctx=allow_popup_ctx)
     fg = int(user32.GetForegroundWindow() or 0)
+    if key_vk == VK_DELETE and fg and is_tos_process_hwnd(fg):
+        _report_error(f"Safety guard blocked VK_DELETE chord on TOS {hex(fg)}")
+        raise RuntimeError("Blocked VK_DELETE: Thinkorswim owns foreground")
     _emit_audit(label, key_vk, (mod_vk,), fg)
     arr = (INPUT * 4)(
         _make_key_input(mod_vk, key_up=False, extended=False),
@@ -2112,27 +2170,69 @@ def send_vk_chord_atomic(
     return time.perf_counter()
 
 
+def _wait_mouse_buttons_brief(max_wait_sec: float = 0.055) -> None:
+    """Option A smooth-cursor guard: if a physical mouse click is in flight, wait briefly so
+    Windows settles foreground onto the clicked window before VK_CONTROL or Enter is pressed."""
+    if not ((user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000) or (user32.GetAsyncKeyState(VK_RBUTTON) & 0x8000)):
+        return
+    t0 = time.perf_counter()
+    while (time.perf_counter() - t0) < max_wait_sec:
+        if not ((user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000) or (user32.GetAsyncKeyState(VK_RBUTTON) & 0x8000)):
+            time.sleep(0.012)
+            return
+        time.sleep(0.010)
+
+
+def _read_settled_foreground(settle_zero_sec: float = 0.025) -> int:
+    fg = int(user32.GetForegroundWindow() or 0)
+    if not fg and settle_zero_sec > 0.0:
+        time.sleep(settle_zero_sec)
+        fg = int(user32.GetForegroundWindow() or 0)
+    return fg
+
+
+def _check_guarded_target_fg(
+    fg: int,
+    stage_prefix: str,
+    desc: str,
+    expected_hwnd: int,
+    expected_pid: int,
+) -> None:
+    if not fg:
+        raise FocusLostError(f"No foreground window (fg=0x0) {stage_prefix}{desc}")
+    if is_tos_process_hwnd(fg):
+        verb = "owns" if stage_prefix.startswith("before") else "stole"
+        raise TosForegroundError(f"Blocked {desc}: Thinkorswim {verb} foreground ({hex(fg)})")
+    if expected_hwnd and fg != expected_hwnd:
+        raise FocusLostError(f"Target lost foreground {stage_prefix}{desc} (fg={hex(fg)}, exp={hex(expected_hwnd)})")
+    if expected_pid:
+        fg_pid = get_hwnd_pid(fg)
+        if fg_pid != expected_pid:
+            raise FocusLostError(
+                f"Target PID lost foreground {stage_prefix}{desc} (fg={hex(fg)}, pid={fg_pid}, exp_pid={expected_pid})"
+            )
+
+
 def send_ctrl_vk_guarded(
     vk: int,
     *,
     shift: bool = False,
     hold_sec: float = 0.032,
     expected_hwnd: int = 0,
+    expected_pid: int = 0,
     label: str = "",
 ) -> None:
     """
     Universal guarded `Ctrl+[Shift+]<vk>` sender for Bookmap & Browser ONLY:
       - INVARIANT #3: Refuses to run (before Ctrl down AND before `<vk>` down) if
         Thinkorswim owns foreground, regardless of `shift`!
-      - Verifies `GetForegroundWindow() == expected_hwnd` when specified.
+      - Refuses to run when foreground is `0x0` (transient transition), or when
+        `expected_hwnd` / `expected_pid` does not match.
     """
     desc = label or f"VK_{vk:#04x}"
-    fg_pre = int(user32.GetForegroundWindow() or 0)
-    if fg_pre and is_tos_process_hwnd(fg_pre):
-        _report_error(f"Safety guard blocked send_ctrl_vk_guarded({desc}): Thinkorswim owns foreground {hex(fg_pre)}")
-        raise RuntimeError("Blocked Ctrl shortcut: Thinkorswim owns foreground")
-    if expected_hwnd and fg_pre != expected_hwnd:
-        raise FocusLostError(f"Target lost foreground before {desc} (fg={hex(fg_pre)}, exp={hex(expected_hwnd)})")
+    _wait_mouse_buttons_brief(0.055)
+    fg_pre = _read_settled_foreground(0.025)
+    _check_guarded_target_fg(fg_pre, "before ", desc, expected_hwnd, expected_pid)
 
     mods = (VK_CONTROL, VK_SHIFT) if shift else (VK_CONTROL,)
     _emit_audit(desc, vk, mods, fg_pre)
@@ -2146,12 +2246,8 @@ def send_ctrl_vk_guarded(
             _send_one(_make_key_vk_event(VK_SHIFT, key_up=False))
         try:
             time.sleep(hold_sec)
-            fg_mid = int(user32.GetForegroundWindow() or 0)
-            if fg_mid and is_tos_process_hwnd(fg_mid):
-                _report_error(f"Safety guard blocked keydown({desc}): Thinkorswim stole foreground {hex(fg_mid)}")
-                raise RuntimeError("Blocked Ctrl shortcut: Thinkorswim stole foreground")
-            if expected_hwnd and fg_mid != expected_hwnd:
-                raise FocusLostError(f"Target lost foreground mid-{desc} (fg={hex(fg_mid)}, exp={hex(expected_hwnd)})")
+            fg_mid = _read_settled_foreground(0.020)
+            _check_guarded_target_fg(fg_mid, "mid-", desc, expected_hwnd, expected_pid)
             _send_one(_make_key_vk_event(vk, key_up=False))
             try:
                 time.sleep(hold_sec)
@@ -2165,15 +2261,31 @@ def send_ctrl_vk_guarded(
         _send_one(_make_key_vk_event(VK_CONTROL, key_up=True))
 
 
-def send_ctrl_key_guarded(key_char: str, hold_sec: float = 0.035, expected_hwnd: int = 0) -> None:
+def send_ctrl_key_guarded(
+    key_char: str,
+    hold_sec: float = 0.035,
+    expected_hwnd: int = 0,
+    expected_pid: int = 0,
+) -> None:
     ch = key_char.upper()
-    send_ctrl_vk_guarded(ord(ch[0]), shift=False, hold_sec=hold_sec, expected_hwnd=expected_hwnd, label=f"Ctrl+{ch[0]}")
+    send_ctrl_vk_guarded(
+        ord(ch[0]),
+        shift=False,
+        hold_sec=hold_sec,
+        expected_hwnd=expected_hwnd,
+        expected_pid=expected_pid,
+        label=f"Ctrl+{ch[0]}",
+    )
 
 
-def send_enter_reliable(hold_sec: float = 0.035, expected_hwnd: int = 0) -> None:
-    fg = int(user32.GetForegroundWindow() or 0)
-    if expected_hwnd and fg != expected_hwnd:
-        raise FocusLostError("Foreground left target window before Enter")
+def send_enter_reliable(
+    hold_sec: float = 0.035,
+    expected_hwnd: int = 0,
+    expected_pid: int = 0,
+) -> None:
+    _wait_mouse_buttons_brief(0.055)
+    fg = _read_settled_foreground(0.025)
+    _check_guarded_target_fg(fg, "before ", "Enter", expected_hwnd, expected_pid)
     _emit_audit("Enter", VK_RETURN, (), fg)
     inp_d = _make_key_vk_event(VK_RETURN, key_up=False)
     user32.SendInput(1, ctypes.byref(inp_d), ctypes.sizeof(INPUT))
@@ -2185,8 +2297,10 @@ def send_enter_reliable(hold_sec: float = 0.035, expected_hwnd: int = 0) -> None
 
 
 def send_escape_reliable(hold_sec: float = 0.025) -> None:
+    global _last_synthetic_esc_ts
     fg = int(user32.GetForegroundWindow() or 0)
     _emit_audit("Escape", VK_ESCAPE, (), fg)
+    _last_synthetic_esc_ts = time.perf_counter()
     inp_d = _make_key_vk_event(VK_ESCAPE, key_up=False)
     user32.SendInput(1, ctypes.byref(inp_d), ctypes.sizeof(INPUT))
     try:
@@ -2194,6 +2308,45 @@ def send_escape_reliable(hold_sec: float = 0.025) -> None:
     finally:
         inp_u = _make_key_vk_event(VK_ESCAPE, key_up=True)
         user32.SendInput(1, ctypes.byref(inp_u), ctypes.sizeof(INPUT))
+        _last_synthetic_esc_ts = time.perf_counter()
+
+
+def _verify_point_target_and_save_cursor(
+    x: int,
+    y: int,
+    expected_hwnd: int,
+    label: str,
+    allow_popup_ctx: tuple[int, set[int], int, int] | None = None,
+) -> tuple[wintypes.POINT, bool]:
+    _verify_expected_foreground(expected_hwnd, label, allow_popup_ctx=allow_popup_ctx)
+    hit = user32.WindowFromPoint(wintypes.POINT(int(x), int(y)))
+    hit_root = int(user32.GetAncestor(hit, GA_ROOT) or 0) if hit else 0
+    if hit_root != expected_hwnd:
+        if allow_popup_ctx is None or not is_verified_autocomplete_popup(
+            hit_root, expected_hwnd, allow_popup_ctx[0], allow_popup_ctx[1], int(x), int(y)
+        )[0]:
+            raise FocusLostError("Target symbol box is covered by another window")
+    orig_pt = wintypes.POINT()
+    has_orig = bool(user32.GetCursorPos(ctypes.byref(orig_pt)))
+    return orig_pt, has_orig
+
+
+def _send_primary_click_once(
+    expected_hwnd: int,
+    down_flag: int,
+    up_flag: int,
+    allow_popup_ctx: tuple[int, set[int], int, int] | None = None,
+) -> None:
+    _verify_expected_foreground(expected_hwnd, "mouse down", allow_popup_ctx=allow_popup_ctx)
+    inp_down = INPUT()
+    inp_down.type = INPUT_MOUSE
+    inp_down.union.mi = MOUSEINPUT(0, 0, 0, down_flag, 0, 0)
+    user32.SendInput(1, ctypes.byref(inp_down), ctypes.sizeof(INPUT))
+    time.sleep(0.030)
+    inp_up = INPUT()
+    inp_up.type = INPUT_MOUSE
+    inp_up.union.mi = MOUSEINPUT(0, 0, 0, up_flag, 0, 0)
+    user32.SendInput(1, ctypes.byref(inp_up), ctypes.sizeof(INPUT))
 
 
 def click_screen_point_safe(
@@ -2208,17 +2361,9 @@ def click_screen_point_safe(
     (when not a verified popup), handles `SM_SWAPBUTTON`, clicks via `SendInput`,
     and immediately restores prior cursor in `try/finally`.
     """
-    _verify_expected_foreground(expected_hwnd, "mouse click", allow_popup_ctx=allow_popup_ctx)
-    hit = user32.WindowFromPoint(wintypes.POINT(int(x), int(y)))
-    hit_root = int(user32.GetAncestor(hit, GA_ROOT) or 0) if hit else 0
-    if hit_root != expected_hwnd:
-        if allow_popup_ctx is None or not is_verified_autocomplete_popup(
-            hit_root, expected_hwnd, allow_popup_ctx[0], allow_popup_ctx[1], int(x), int(y)
-        )[0]:
-            raise FocusLostError("Target symbol box is covered by another window")
-
-    orig_pt = wintypes.POINT()
-    has_orig = bool(user32.GetCursorPos(ctypes.byref(orig_pt)))
+    orig_pt, has_orig = _verify_point_target_and_save_cursor(
+        x, y, expected_hwnd, "mouse click", allow_popup_ctx=allow_popup_ctx
+    )
     swapped = is_primary_mouse_swapped()
     down_flag = MOUSEEVENTF_RIGHTDOWN if swapped else MOUSEEVENTF_LEFTDOWN
     up_flag = MOUSEEVENTF_RIGHTUP if swapped else MOUSEEVENTF_LEFTUP
@@ -2226,17 +2371,64 @@ def click_screen_point_safe(
     user32.SetCursorPos(int(x), int(y))
     try:
         time.sleep(0.022)
-        _verify_expected_foreground(expected_hwnd, "mouse down", allow_popup_ctx=allow_popup_ctx)
-        inp_down = INPUT()
-        inp_down.type = INPUT_MOUSE
-        inp_down.union.mi = MOUSEINPUT(0, 0, 0, down_flag, 0, 0)
-        user32.SendInput(1, ctypes.byref(inp_down), ctypes.sizeof(INPUT))
-        time.sleep(0.030)
-        inp_up = INPUT()
-        inp_up.type = INPUT_MOUSE
-        inp_up.union.mi = MOUSEINPUT(0, 0, 0, up_flag, 0, 0)
-        user32.SendInput(1, ctypes.byref(inp_up), ctypes.sizeof(INPUT))
+        _send_primary_click_once(expected_hwnd, down_flag, up_flag, allow_popup_ctx=allow_popup_ctx)
         time.sleep(0.035)
+    finally:
+        if restore_cursor and has_orig:
+            user32.SetCursorPos(orig_pt.x, orig_pt.y)
+
+
+def double_click_screen_point_safe(
+    x: int,
+    y: int,
+    expected_hwnd: int,
+    restore_cursor: bool = True,
+    allow_popup_ctx: tuple[int, set[int], int, int] | None = None,
+) -> None:
+    """Safely double-clicks `(x, y)` on `expected_hwnd` and restores cursor in `finally`."""
+    orig_pt, has_orig = _verify_point_target_and_save_cursor(
+        x, y, expected_hwnd, "mouse double-click", allow_popup_ctx=allow_popup_ctx
+    )
+    swapped = is_primary_mouse_swapped()
+    down_flag = MOUSEEVENTF_RIGHTDOWN if swapped else MOUSEEVENTF_LEFTDOWN
+    up_flag = MOUSEEVENTF_RIGHTUP if swapped else MOUSEEVENTF_LEFTUP
+
+    user32.SetCursorPos(int(x), int(y))
+    try:
+        time.sleep(0.022)
+        _send_primary_click_once(expected_hwnd, down_flag, up_flag, allow_popup_ctx=allow_popup_ctx)
+        time.sleep(0.045)
+        _send_primary_click_once(expected_hwnd, down_flag, up_flag, allow_popup_ctx=allow_popup_ctx)
+        time.sleep(0.035)
+    finally:
+        if restore_cursor and has_orig:
+            user32.SetCursorPos(orig_pt.x, orig_pt.y)
+
+
+def scroll_wheel_at_point_safe(
+    x: int,
+    y: int,
+    expected_hwnd: int,
+    ticks: int = -10,
+    restore_cursor: bool = True,
+) -> None:
+    """Moves cursor to `(x, y)` inside `expected_hwnd`, sends discrete wheel events, and restores cursor."""
+    count = abs(int(ticks))
+    if count <= 0:
+        return
+    orig_pt, has_orig = _verify_point_target_and_save_cursor(x, y, expected_hwnd, "mouse wheel")
+    delta_u32 = int((WHEEL_DELTA if ticks > 0 else -WHEEL_DELTA) & 0xFFFFFFFF)
+    user32.SetCursorPos(int(x), int(y))
+    try:
+        time.sleep(0.020)
+        for _ in range(count):
+            _verify_expected_foreground(expected_hwnd, "mouse wheel")
+            inp = INPUT()
+            inp.type = INPUT_MOUSE
+            inp.union.mi = MOUSEINPUT(0, 0, delta_u32, MOUSEEVENTF_WHEEL, 0, 0)
+            user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+            time.sleep(0.012)
+        time.sleep(0.025)
     finally:
         if restore_cursor and has_orig:
             user32.SetCursorPos(orig_pt.x, orig_pt.y)
@@ -2601,18 +2793,30 @@ class UiaOcrSidecar:
             return res.get("element") or {} if res.get("ok") else {}
 
     def ocr_screen_rect(
-        self, x: int, y: int, w: int, h: int, scale: int = 3, mode: str = "both", timeout: float = 2.2
+        self,
+        x: int,
+        y: int,
+        w: int,
+        h: int,
+        scale: int = 3,
+        mode: str = "both",
+        timeout: float = 2.2,
+        pad: int = 0,
     ) -> dict:
         with self._lock:
             dl_ms = max(400, int(float(timeout) * 1000.0) - 300)
-            return self._request_locked(
-                {
-                    "cmd": "ocr_rect",
-                    "x": int(x), "y": int(y), "w": int(w), "h": int(h),
-                    "scale": int(scale), "mode": str(mode), "deadline_ms": dl_ms,
-                },
-                timeout=timeout,
-            )
+            payload = {
+                "cmd": "ocr_rect",
+                "x": int(x), "y": int(y), "w": int(w), "h": int(h),
+                "scale": int(scale), "mode": str(mode), "deadline_ms": dl_ms,
+                "pad": max(0, int(pad)),
+            }
+            res = self._request_locked(payload, timeout=timeout)
+            if pad > 0 and isinstance(res, dict) and res.get("ok") and "pad_used" not in res:
+                # Stale sidecar process without `pad` support: restart once transparently
+                self._stop_locked()
+                res = self._request_locked(payload, timeout=timeout)
+            return res
 
     def _stop_locked(self) -> None:
         p = self._proc
@@ -2652,6 +2856,41 @@ class PushResult:
     app_kind: str = ""
 
 
+def _read_clipboard_after_seq_change(
+    seq_before: int, timeout: float = 0.24, max_bytes: int = 256
+) -> tuple[bool, str | None, int, int]:
+    """Polls until clipboard sequence changes after `Ctrl+Insert`, returning `(ok, text, owner_pid, new_seq)`."""
+    deadline = time.perf_counter() + max(0.05, float(timeout))
+    last_seq = seq_before
+    while time.perf_counter() < deadline:
+        cs = int(user32.GetClipboardSequenceNumber())
+        if cs != seq_before:
+            last_seq = cs
+            c_ok, raw_rb, opid, _ = read_clipboard_unicode(max_bytes=max_bytes)
+            return c_ok, raw_rb, opid, last_seq
+        time.sleep(0.014)
+    return False, None, 0, last_seq
+
+
+def _held_modifier_mask() -> int:
+    """Diagnostic bitmask of physical modifier/mouse keys currently held:
+    bit0=Shift, bit1=Ctrl, bit2=Alt, bit3=Win, bit4=LBtn, bit5=RBtn."""
+    mask = 0
+    if user32.GetAsyncKeyState(VK_SHIFT) & 0x8000:
+        mask |= 0x01
+    if user32.GetAsyncKeyState(VK_CONTROL) & 0x8000:
+        mask |= 0x02
+    if user32.GetAsyncKeyState(VK_MENU) & 0x8000:
+        mask |= 0x04
+    if (user32.GetAsyncKeyState(VK_LWIN) & 0x8000) or (user32.GetAsyncKeyState(VK_RWIN) & 0x8000):
+        mask |= 0x08
+    if user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000:
+        mask |= 0x10
+    if user32.GetAsyncKeyState(VK_RBUTTON) & 0x8000:
+        mask |= 0x20
+    return mask
+
+
 def _execute_verified_symbol_push(
     ticker: str,
     app_kind: str,
@@ -2672,10 +2911,11 @@ def _execute_verified_symbol_push(
     """
     Live-trading-safe symbol push for calibrated Main TOS (`tos`) or Webull (`webull`):
       - Strict maximize, DPI, window size (±6px), bounds, modal, and WindowFromPoint checks.
-      - HardwareInputGuard (`BlockInput(True)`) around `Click -> Home -> Shift+End -> Shift+Insert`
-        (plus `Delete` ONLY on Webull, NEVER on Java Swing TOS).
-      - Mandatory Clipboard Read-Back (`Home -> Shift+End -> Ctrl+Insert`) before pressing Enter.
-      - ZERO `Ctrl+<letter>` keys ever dispatched.
+      - For `tos`: 4-step race-free EDT handshake (focus probe -> clipboard-safe paste + FIFO
+        Ctrl+Insert barrier with zero clipboard clear in between -> empty-clipboard sentinel
+        readback -> atomic End + Enter after `on_before_push`), ZERO `Ctrl+<letter>` or `VK_DELETE`.
+      - For `webull`: HardwareInputGuard around `Click -> Home -> Shift+End -> Shift+Insert -> Delete`
+        with UIA/clipboard read-back and dropdown rect stabilization.
     """
     clean_ticker = parse_valid_ticker(ticker)
     if not clean_ticker:
@@ -2685,6 +2925,7 @@ def _execute_verified_symbol_push(
         record_trace(f"PUSH {label} '{clean_ticker}' -> ABORT (modal pre-focus)")
         return PushResult(False, label, f"{label}: close open popup/dialog first!", app_kind=app_kind)
 
+    was_fg = (int(user32.GetForegroundWindow() or 0) == win.hwnd)
     was_iconic = win.is_iconic
     if not focus_window_no_alt(win.hwnd, max_attempts=10):
         record_trace(f"PUSH {label} '{clean_ticker}' -> ABORT (focus failed)")
@@ -2723,9 +2964,6 @@ def _execute_verified_symbol_push(
     if (user32.GetAncestor(hit, GA_ROOT) if hit else 0) != win.hwnd:
         return PushResult(False, label, f"{label}: symbol box covered!", app_kind=app_kind)
 
-    if callable(on_before_push):
-        on_before_push(clean_ticker)
-
     pre_popups = snapshot_process_popups(win.hwnd, win.pid)
     pre_hwnds = set(pre_popups.keys())
     popup_ctx = (win.pid, pre_hwnds, click_x, click_y)
@@ -2733,79 +2971,248 @@ def _execute_verified_symbol_push(
     last_clip_seq = 0
     require_bi = (app_kind == "webull")
 
+    def _tos_safe_escape() -> None:
+        if int(user32.GetForegroundWindow() or 0) == win.hwnd and not has_modal_or_popup(win.hwnd, "tos"):
+            with HardwareInputGuard():
+                if int(user32.GetForegroundWindow() or 0) == win.hwnd:
+                    send_vk_tap_atomic(
+                        VK_ESCAPE, expected_hwnd=win.hwnd, label="Escape", allow_popup_ctx=popup_ctx
+                    )
+
     try:
-        clip_ok, last_clip_seq = write_clipboard_unicode(clean_ticker, exclude_from_history=True)
-        if not clip_ok:
-            return PushResult(False, label, f"{label}: clipboard busy", app_kind=app_kind)
-
-        with HardwareInputGuard() as g1:
-            if require_bi and not g1.blocked_ok:
-                return PushResult(False, label, f"{label}: run as Admin for BlockInput safety", last_clip_seq=last_clip_seq, app_kind=app_kind)
-            click_screen_point_safe(click_x, click_y, expected_hwnd=win.hwnd, restore_cursor=True)
-            send_vk_tap_atomic(VK_HOME, extended=True, expected_hwnd=win.hwnd, label="Home", allow_popup_ctx=popup_ctx)
-            time.sleep(0.018)
-            send_vk_chord_atomic(VK_SHIFT, VK_END, key_extended=True, expected_hwnd=win.hwnd, label="Shift+End", allow_popup_ctx=popup_ctx)
-            time.sleep(0.018)
-            paste_ts = send_vk_chord_atomic(VK_SHIFT, VK_INSERT, key_extended=True, expected_hwnd=win.hwnd, label="Shift+Insert", allow_popup_ctx=popup_ctx)
-            if app_kind != "tos":
-                time.sleep(0.025)
-                send_vk_tap_atomic(VK_DELETE, extended=True, expected_hwnd=win.hwnd, label="Delete", allow_popup_ctx=popup_ctx)
-
-        time.sleep(0.040)
-
-        # Read-Back Verification (no Ctrl+<letter>!)
         verified_match = False
         readback_val = ""
         readback_mode = "Clip"
-        if sidecar is not None and app_kind != "tos" and sidecar.is_running():
-            u_el = sidecar.query_focused_element(timeout=0.35)
-            if u_el.get("found") and u_el.get("has_value_pattern"):
-                cand_u = str(u_el.get("value") or "").strip().upper()
-                if cand_u:
-                    readback_val = cand_u
-                    if cand_u == clean_ticker:
-                        verified_match = True
-                        readback_mode = "UIA"
+        paste_ts = t_push0
 
-        if not verified_match:
-            _, seq_empty = write_clipboard_unicode("", exclude_from_history=True)
-            last_clip_seq = seq_empty
-            with HardwareInputGuard() as g2:
-                if require_bi and not g2.blocked_ok:
-                    return PushResult(False, label, f"{label}: BlockInput unavailable", last_clip_seq=last_clip_seq, app_kind=app_kind)
-                send_vk_tap_atomic(VK_HOME, extended=True, expected_hwnd=win.hwnd, label="Home", allow_popup_ctx=popup_ctx)
-                time.sleep(0.016)
-                send_vk_chord_atomic(VK_SHIFT, VK_END, key_extended=True, expected_hwnd=win.hwnd, label="Shift+End", allow_popup_ctx=popup_ctx)
-                time.sleep(0.016)
-                send_vk_chord_atomic(VK_CONTROL, VK_INSERT, key_extended=True, expected_hwnd=win.hwnd, label="Ctrl+Insert", allow_popup_ctx=popup_ctx)
+        # TOS diagnostic telemetry
+        pre_rb = ""
+        barrier_rb = ""
+        probe_ms = -1
+        bar_ms = -1
+        sent_ms = -1
+        bar_opid_ok: bool | None = None
+        sent_opid_ok: bool | None = None
+        mods_at_paste = 0
+        tries_used = 0
+        tos_abort_reason = ""
+        tos_abort_msg = ""
 
-            t_rb = time.perf_counter()
-            seq_changed = False
-            while (time.perf_counter() - t_rb) < 0.24:
-                cs = int(user32.GetClipboardSequenceNumber())
-                if cs != seq_empty:
-                    seq_changed = True
-                    last_clip_seq = cs
+        if app_kind == "tos":
+            for attempt in range(2):
+                tries_used = attempt + 1
+                if attempt > 0:
+                    time.sleep(0.060)
+                    if has_modal_or_popup(win.hwnd, "tos"):
+                        tos_abort_reason = "modal_before_retry"
+                        tos_abort_msg = f"{label}: dialog appeared — aborted"
+                        break
+                    if inspect_new_process_popups(win.hwnd, win.pid, pre_hwnds, click_x, click_y)[0] == "blocking":
+                        tos_abort_reason = "popup_before_retry"
+                        tos_abort_msg = f"{label}: popup blocked retry — aborted"
+                        break
+                    _verify_expected_foreground(win.hwnd, "retry", allow_popup_ctx=popup_ctx)
+
+                # Step 1: Focus & Calibration Probe (click -> Home -> Shift+End -> Ctrl+Insert)
+                probe_ok = False
+                probe_invalid = False
+                probe_invalid_txt = ""
+                max_probe_clicks = 2 if attempt == 0 else 1
+                for p_try in range(max_probe_clicks):
+                    if p_try > 0:
+                        time.sleep(0.050)
+                        if has_modal_or_popup(win.hwnd, "tos"):
+                            tos_abort_reason = "modal_before_reprobe"
+                            tos_abort_msg = f"{label}: dialog appeared — aborted"
+                            break
+                        if inspect_new_process_popups(win.hwnd, win.pid, pre_hwnds, click_x, click_y)[0] == "blocking":
+                            tos_abort_reason = "popup_before_reprobe"
+                            tos_abort_msg = f"{label}: popup blocked focus probe — aborted"
+                            break
+                    clr_ok, seq_probe = write_clipboard_unicode("", exclude_from_history=True)
+                    if not clr_ok:
+                        tos_abort_reason = "clip_busy_probe"
+                        tos_abort_msg = f"{label}: clipboard busy"
+                        break
+                    last_clip_seq = seq_probe
+                    with HardwareInputGuard():
+                        click_screen_point_safe(click_x, click_y, expected_hwnd=win.hwnd, restore_cursor=True)
+                        send_vk_tap_atomic(VK_HOME, extended=True, expected_hwnd=win.hwnd, label="Home", allow_popup_ctx=popup_ctx)
+                        time.sleep(0.016)
+                        send_vk_chord_atomic(VK_SHIFT, VK_END, key_extended=True, expected_hwnd=win.hwnd, label="Shift+End", allow_popup_ctx=popup_ctx)
+                        time.sleep(0.016)
+                        send_vk_chord_atomic(VK_CONTROL, VK_INSERT, key_extended=True, expected_hwnd=win.hwnd, label="Ctrl+Insert", allow_popup_ctx=popup_ctx)
+
+                    t_pr0 = time.perf_counter()
+                    p_ok, raw_pre, _p_opid, seq_pr = _read_clipboard_after_seq_change(seq_probe, timeout=0.50, max_bytes=256)
+                    probe_ms = int((time.perf_counter() - t_pr0) * 1000)
+                    last_clip_seq = seq_pr
+                    if p_ok and raw_pre is not None:
+                        pre_s = raw_pre.strip()
+                        if ("\t" in raw_pre) or ("\n" in raw_pre) or ("\r" in raw_pre) or len(pre_s) > 32:
+                            probe_invalid = True
+                            probe_invalid_txt = repr(pre_s[:24])
+                            break
+                        if pre_s:
+                            pre_rb = pre_s.upper()[:16]
+                            probe_ok = True
+                            break
+
+                if tos_abort_msg:
                     break
-                time.sleep(0.014)
-            if seq_changed:
-                c_ok, raw_rb, _, _ = read_clipboard_unicode(max_bytes=256)
+                if probe_invalid:
+                    tos_abort_reason = f"probe_invalid={probe_invalid_txt}"
+                    tos_abort_msg = f"{label}: unexpected box text — re-pick in ⚙"
+                    break
+                if not probe_ok:
+                    tos_abort_reason = "probe_timeout"
+                    tos_abort_msg = f"{label} BLOCKED: symbol box did not respond — retry or re-pick in ⚙"
+                    break
+
+                # Step 2: Clipboard-Safe Paste + FIFO Barrier (NO clipboard write between paste & copy!)
+                clip_ok, seq_paste = write_clipboard_unicode(clean_ticker, exclude_from_history=True)
+                if not clip_ok:
+                    tos_abort_reason = "clip_busy_paste"
+                    tos_abort_msg = f"{label}: clipboard busy"
+                    break
+                last_clip_seq = seq_paste
+                mods_at_paste = _held_modifier_mask()
+                with HardwareInputGuard():
+                    send_vk_tap_atomic(VK_HOME, extended=True, expected_hwnd=win.hwnd, label="Home", allow_popup_ctx=popup_ctx)
+                    time.sleep(0.016)
+                    send_vk_chord_atomic(VK_SHIFT, VK_END, key_extended=True, expected_hwnd=win.hwnd, label="Shift+End", allow_popup_ctx=popup_ctx)
+                    time.sleep(0.016)
+                    paste_ts = send_vk_chord_atomic(VK_SHIFT, VK_INSERT, key_extended=True, expected_hwnd=win.hwnd, label="Shift+Insert", allow_popup_ctx=popup_ctx)
+                    time.sleep(0.025)
+                    send_vk_tap_atomic(VK_HOME, extended=True, expected_hwnd=win.hwnd, label="Home", allow_popup_ctx=popup_ctx)
+                    time.sleep(0.016)
+                    send_vk_chord_atomic(VK_SHIFT, VK_END, key_extended=True, expected_hwnd=win.hwnd, label="Shift+End", allow_popup_ctx=popup_ctx)
+                    time.sleep(0.016)
+                    send_vk_chord_atomic(VK_CONTROL, VK_INSERT, key_extended=True, expected_hwnd=win.hwnd, label="Ctrl+Insert", allow_popup_ctx=popup_ctx)
+
+                t_bar0 = time.perf_counter()
+                b_ok, raw_bar, b_opid, seq_bar = _read_clipboard_after_seq_change(seq_paste, timeout=0.60, max_bytes=256)
+                bar_ms = int((time.perf_counter() - t_bar0) * 1000)
+                last_clip_seq = seq_bar
+                if not b_ok or raw_bar is None:
+                    # Timeout: do NOT retry (late Ctrl+Insert could race) and do NOT Escape.
+                    tos_abort_reason = "barrier_timeout"
+                    tos_abort_msg = f"{label} BLOCKED: TOS readback timed out (barrier)"
+                    readback_val = ""
+                    break
+                bar_opid_ok = (b_opid == win.pid) if b_opid else None
+                barrier_rb = raw_bar.strip().upper()[:16]
+                if barrier_rb != clean_ticker:
+                    readback_val = barrier_rb
+                    _tos_safe_escape()
+                    if attempt == 0:
+                        continue
+                    tos_abort_reason = "barrier_mismatch"
+                    break
+
+                # Step 3: Empty-Clipboard Sentinel Readback (Invariant #3 Proof)
+                clr_s_ok, seq_empty = write_clipboard_unicode("", exclude_from_history=True)
+                if not clr_s_ok:
+                    tos_abort_reason = "clip_busy_sentinel"
+                    tos_abort_msg = f"{label}: clipboard busy"
+                    break
+                last_clip_seq = seq_empty
+                with HardwareInputGuard():
+                    send_vk_tap_atomic(VK_HOME, extended=True, expected_hwnd=win.hwnd, label="Home", allow_popup_ctx=popup_ctx)
+                    time.sleep(0.016)
+                    send_vk_chord_atomic(VK_SHIFT, VK_END, key_extended=True, expected_hwnd=win.hwnd, label="Shift+End", allow_popup_ctx=popup_ctx)
+                    time.sleep(0.016)
+                    send_vk_chord_atomic(VK_CONTROL, VK_INSERT, key_extended=True, expected_hwnd=win.hwnd, label="Ctrl+Insert", allow_popup_ctx=popup_ctx)
+
+                t_s0 = time.perf_counter()
+                s_ok, raw_sent, s_opid, seq_sent = _read_clipboard_after_seq_change(seq_empty, timeout=0.45, max_bytes=256)
+                sent_ms = int((time.perf_counter() - t_s0) * 1000)
+                last_clip_seq = seq_sent
+                if not s_ok or raw_sent is None:
+                    # Timeout: do NOT retry and do NOT Escape.
+                    tos_abort_reason = "sentinel_timeout"
+                    tos_abort_msg = f"{label} BLOCKED: TOS readback timed out (sentinel)"
+                    readback_val = ""
+                    break
+                sent_opid_ok = (s_opid == win.pid) if s_opid else None
+                readback_val = raw_sent.strip().upper()[:16]
+                if readback_val == clean_ticker:
+                    verified_match = True
+                    break
+                _tos_safe_escape()
+                if attempt == 0:
+                    continue
+                tos_abort_reason = "sentinel_mismatch"
+                break
+        else:
+            clip_ok, last_clip_seq = write_clipboard_unicode(clean_ticker, exclude_from_history=True)
+            if not clip_ok:
+                return PushResult(False, label, f"{label}: clipboard busy", app_kind=app_kind)
+
+            with HardwareInputGuard() as g1:
+                if require_bi and not g1.blocked_ok:
+                    return PushResult(False, label, f"{label}: run as Admin for BlockInput safety", last_clip_seq=last_clip_seq, app_kind=app_kind)
+                click_screen_point_safe(click_x, click_y, expected_hwnd=win.hwnd, restore_cursor=True)
+                send_vk_tap_atomic(VK_HOME, extended=True, expected_hwnd=win.hwnd, label="Home", allow_popup_ctx=popup_ctx)
+                time.sleep(0.018)
+                send_vk_chord_atomic(VK_SHIFT, VK_END, key_extended=True, expected_hwnd=win.hwnd, label="Shift+End", allow_popup_ctx=popup_ctx)
+                time.sleep(0.018)
+                paste_ts = send_vk_chord_atomic(VK_SHIFT, VK_INSERT, key_extended=True, expected_hwnd=win.hwnd, label="Shift+Insert", allow_popup_ctx=popup_ctx)
+                time.sleep(0.025)
+                send_vk_tap_atomic(VK_DELETE, extended=True, expected_hwnd=win.hwnd, label="Delete", allow_popup_ctx=popup_ctx)
+
+            time.sleep(0.040)
+
+            # Read-Back Verification (no Ctrl+<letter>!)
+            if sidecar is not None and sidecar.is_running():
+                u_el = sidecar.query_focused_element(timeout=0.35)
+                if u_el.get("found") and u_el.get("has_value_pattern"):
+                    cand_u = str(u_el.get("value") or "").strip().upper()
+                    if cand_u:
+                        readback_val = cand_u
+                        if cand_u == clean_ticker:
+                            verified_match = True
+                            readback_mode = "UIA"
+
+            if not verified_match:
+                _, seq_empty = write_clipboard_unicode("", exclude_from_history=True)
+                last_clip_seq = seq_empty
+                with HardwareInputGuard() as g2:
+                    if require_bi and not g2.blocked_ok:
+                        return PushResult(False, label, f"{label}: BlockInput unavailable", last_clip_seq=last_clip_seq, app_kind=app_kind)
+                    send_vk_tap_atomic(VK_HOME, extended=True, expected_hwnd=win.hwnd, label="Home", allow_popup_ctx=popup_ctx)
+                    time.sleep(0.016)
+                    send_vk_chord_atomic(VK_SHIFT, VK_END, key_extended=True, expected_hwnd=win.hwnd, label="Shift+End", allow_popup_ctx=popup_ctx)
+                    time.sleep(0.016)
+                    send_vk_chord_atomic(VK_CONTROL, VK_INSERT, key_extended=True, expected_hwnd=win.hwnd, label="Ctrl+Insert", allow_popup_ctx=popup_ctx)
+
+                c_ok, raw_rb, _, seq_rb = _read_clipboard_after_seq_change(seq_empty, timeout=0.24, max_bytes=256)
+                last_clip_seq = seq_rb
                 if c_ok and raw_rb is not None:
                     readback_val = raw_rb.strip().upper()
                     if readback_val == clean_ticker:
                         verified_match = True
 
-            if app_kind == "tos" and user32.GetForegroundWindow() == win.hwnd:
-                with HardwareInputGuard():
-                    if user32.GetForegroundWindow() == win.hwnd:
-                        send_vk_tap_atomic(VK_END, extended=True, expected_hwnd=win.hwnd, label="End", allow_popup_ctx=popup_ctx)
-
         if not verified_match:
-            if app_kind == "tos" and user32.GetForegroundWindow() == win.hwnd:
-                with HardwareInputGuard():
-                    if user32.GetForegroundWindow() == win.hwnd:
-                        send_vk_tap_atomic(VK_ESCAPE, expected_hwnd=win.hwnd, label="Escape", allow_popup_ctx=popup_ctx)
+            ms_fail = int((time.perf_counter() - t_push0) * 1000)
             shown = readback_val[:14] if readback_val else "empty"
+            if app_kind == "tos":
+                pop_ps, pop_desc, _ = inspect_new_process_popups(win.hwnd, win.pid, pre_hwnds, click_x, click_y)
+                pop_tag = f"{pop_ps}:{pop_desc[:24]}" if pop_ps != "none" else "none"
+                opid_tag = (
+                    f"b={'1' if bar_opid_ok else ('0' if bar_opid_ok is False else '?')}"
+                    f"/s={'1' if sent_opid_ok else ('0' if sent_opid_ok is False else '?')}"
+                )
+                record_trace(
+                    f"PUSH {label} '{clean_ticker}' -> BLOCKED (why={tos_abort_reason or 'mismatch'}, "
+                    f"readback={shown!r}, pre={pre_rb or '-'}, bar={barrier_rb or '-'}, "
+                    f"{ms_fail}ms pr={probe_ms}ms bar_ms={bar_ms}ms sent_ms={sent_ms}ms, "
+                    f"was_fg={int(was_fg)}, opid={opid_tag}, mods=0x{mods_at_paste:02x}, "
+                    f"tries={tries_used}, pop={pop_tag})",
+                    level="WARN",
+                )
+                msg_out = tos_abort_msg or f"{label} BLOCKED: box read '{shown}' != '{clean_ticker}'"
+                return PushResult(False, label, msg_out, last_clip_seq=last_clip_seq, app_kind=app_kind)
             record_trace(f"PUSH {label} '{clean_ticker}' -> BLOCKED (readback={shown!r})")
             return PushResult(
                 False, label, f"{label} BLOCKED: box read '{shown}' != '{clean_ticker}'",
@@ -2863,11 +3270,19 @@ def _execute_verified_symbol_push(
         if inspect_new_process_popups(win.hwnd, win.pid, pre_hwnds, click_x, click_y)[0] == "blocking":
             return PushResult(False, label, f"{label}: dialog appeared before Enter — aborted", last_clip_seq=last_clip_seq, app_kind=app_kind)
 
+        # Record own push strictly right before Enter (never on blocked/aborted pushes)
+        if callable(on_before_push):
+            on_before_push(clean_ticker)
+
         with HardwareInputGuard() as g_ent:
             if require_bi and not g_ent.blocked_ok:
                 return PushResult(False, label, f"{label}: BlockInput failed before Enter", last_clip_seq=last_clip_seq, app_kind=app_kind)
+            if app_kind == "tos":
+                send_vk_tap_atomic(VK_END, extended=True, expected_hwnd=win.hwnd, label="End", allow_popup_ctx=popup_ctx)
+                time.sleep(0.016)
             send_vk_tap_atomic(VK_RETURN, extended=False, expected_hwnd=win.hwnd, label="Enter", allow_popup_ctx=popup_ctx)
 
+        post_pop_tag = "none"
         if app_kind == "webull":
             t_ent = time.perf_counter()
             closed_streak = 0
@@ -2881,9 +3296,24 @@ def _execute_verified_symbol_push(
                     closed_streak = 0
         else:
             time.sleep(0.070)
+            post_ps, post_pdesc, _ = inspect_new_process_popups(win.hwnd, win.pid, pre_hwnds, click_x, click_y)
+            if post_ps != "none":
+                post_pop_tag = f"{post_ps}:{post_pdesc[:24]}"
 
         ms = int((time.perf_counter() - t_push0) * 1000)
-        record_trace(f"PUSH {label} '{clean_ticker}' -> OK (rb={readback_mode}, {ms}ms)")
+        if app_kind == "tos":
+            opid_tag = (
+                f"b={'1' if bar_opid_ok else ('0' if bar_opid_ok is False else '?')}"
+                f"/s={'1' if sent_opid_ok else ('0' if sent_opid_ok is False else '?')}"
+            )
+            record_trace(
+                f"PUSH {label} '{clean_ticker}' -> OK (rb={readback_mode}, {ms}ms, "
+                f"pr={probe_ms}ms bar={bar_ms}ms sent={sent_ms}ms, pre={pre_rb or '-'}, "
+                f"was_fg={int(was_fg)}, opid={opid_tag}, mods=0x{mods_at_paste:02x}, "
+                f"tries={tries_used}, post_pop={post_pop_tag})"
+            )
+        else:
+            record_trace(f"PUSH {label} '{clean_ticker}' -> OK (rb={readback_mode}, {ms}ms)")
         return PushResult(True, label, f"✅ {label}: '{clean_ticker}' loaded ({ms}ms)!", last_clip_seq=last_clip_seq, app_kind=app_kind)
     except FocusLostError as fe:
         record_trace(f"PUSH {label} '{clean_ticker}' -> FOCUS_LOST ({fe})")
@@ -3432,11 +3862,33 @@ def fit_verified_grid_lattice_ex(
 
     def _build_cells_for_layout(entry: tuple, unique_layout: bool) -> list[GridCellRect]:
         rows, cols, _, _, slot_syms, slot_idx, best_assigned, _, _, _ = entry
+        raw_row_items: dict[int, list[tuple[int, int, int]]] = {}
+        for (rr, cc), (hx, hy) in best_assigned.items():
+            raw_row_items.setdefault(rr, []).append((cc, hx, hy))
+
+        min_bi = int(round(20 * dpi_sc))
+        max_bi = int(round(62 * dpi_sc))
+        obs_deltas: list[int] = []
+        for r_items in raw_row_items.values():
+            if len(r_items) >= 2:
+                r_max = max(it[2] for it in r_items)
+                for _cc, _hx, hy in r_items:
+                    diff = r_max - hy
+                    if min_bi <= diff <= max_bi:
+                        obs_deltas.append(diff)
+        strip_delta = int(round(sum(obs_deltas) / len(obs_deltas))) if obs_deltas else int(round(44 * dpi_sc))
+
+        norm_assigned: dict[tuple[int, int], tuple[int, int]] = {}
         col_xs_obs: dict[int, list[int]] = {}
         row_ys_obs: dict[int, list[int]] = {}
-        for (rr, cc), (hx, hy) in best_assigned.items():
-            col_xs_obs.setdefault(cc, []).append(hx)
-            row_ys_obs.setdefault(rr, []).append(hy)
+        for rr, r_items in raw_row_items.items():
+            r_max = max(it[2] for it in r_items)
+            for cc, hx, hy in r_items:
+                diff = r_max - hy
+                hy_n = int(hy + strip_delta) if (min_bi <= diff <= max_bi) else int(hy)
+                norm_assigned[(rr, cc)] = (int(hx), hy_n)
+                col_xs_obs.setdefault(cc, []).append(int(hx))
+                row_ys_obs.setdefault(rr, []).append(hy_n)
 
         dx_hdr = max(16, min(68, int(round(sum(col_xs_obs[0]) / len(col_xs_obs[0]) - v_left)))) if 0 in col_xs_obs else int(28 * dpi_sc)
         col_lefts: list[int] = []
@@ -3450,7 +3902,7 @@ def fit_verified_grid_lattice_ex(
             else:
                 col_lefts.append(int(round(v_left + cc * nom_cw)))
 
-        dy_hdr = int(34 * dpi_sc)
+        dy_hdr = int(round(58 * dpi_sc))
         eff_top_pad = (
             max(0, min(int(150 * dpi_sc), int(round(sum(row_ys_obs[0]) / len(row_ys_obs[0]) - v_top - dy_hdr))))
             if 0 in row_ys_obs
@@ -3468,6 +3920,30 @@ def fit_verified_grid_lattice_ex(
             else:
                 row_tops.append(int(round(v_top + eff_top_pad + rr * nom_ch_eff)))
 
+        col_hdr_xs: list[int] = [
+            int(round(sum(col_xs_obs[cc]) / len(col_xs_obs[cc])))
+            if cc in col_xs_obs
+            else int(max(col_lefts[cc], v_left) + dx_hdr)
+            for cc in range(cols)
+        ]
+        obs_row_keys = sorted(row_ys_obs.keys())
+        row_hdr_ys: list[int] = []
+        hdr_y_lo = v_top + int(42 * dpi_sc)
+        hdr_y_hi = wb - int(36 * dpi_sc)
+        for rr in range(rows):
+            if rr in row_ys_obs:
+                ry = int(round(sum(row_ys_obs[rr]) / len(row_ys_obs[rr])))
+            elif len(obs_row_keys) >= 2:
+                r0_k, r1_k = obs_row_keys[0], obs_row_keys[-1]
+                y0_k = sum(row_ys_obs[r0_k]) / len(row_ys_obs[r0_k])
+                y1_k = sum(row_ys_obs[r1_k]) / len(row_ys_obs[r1_k])
+                pitch_r = (y1_k - y0_k) / float(r1_k - r0_k)
+                ry = int(round(y0_k + (rr - r0_k) * pitch_r))
+            else:
+                base_r = (v_top + eff_top_pad) if rr == 0 else row_tops[rr]
+                ry = int(round(base_r + dy_hdr))
+            row_hdr_ys.append(max(hdr_y_lo, min(hdr_y_hi, ry)))
+
         anchored_counts = Counter(slot_syms[rc] for rc in best_assigned if slot_syms[rc])
         leftover_unique = set((Counter(active_syms) - anchored_counts).elements())
         assigned_pts_set = set(best_assigned.values())
@@ -3483,8 +3959,8 @@ def fit_verified_grid_lattice_ex(
                 c_r = col_lefts[cc + 1] - 1 if (cc + 1) < cols else wr
                 c_t = row_tops[rr]
                 c_b = row_tops[rr + 1] - 1 if (rr + 1) < rows else wb
-                dpt = best_assigned.get((rr, cc))
-                hx, hy = dpt if dpt else (int(c_l + dx_hdr), int(c_t + dy_hdr))
+                dpt = norm_assigned.get((rr, cc))
+                hx, hy = dpt if dpt else (col_hdr_xs[cc], row_hdr_ys[rr])
                 if not sym:
                     # Empty / non-equity slot: verified when layout is uniquely established & no stray ticker OCR hit inside box
                     conflict = any(c_l <= ax <= c_r and c_t <= ay <= c_b for (ax, ay, _asym) in unused_cands)
@@ -3898,15 +4374,15 @@ class TosGridCacheAndTracker:
                 _collect(ob, "words_normal", "chrome_normal")
         return hits
 
-    def _verify_or_invalidate_cell_sync(
+    def _verify_or_invalidate_cell_sync_ex(
         self, win: WindowInfo, title_tickers: list[str], cell: GridCellRect,
         sidecar: UiaOcrSidecar, hud_exclude_rect: tuple[int, int, int, int] | None,
-    ) -> str:
+    ) -> tuple[str, int, int, str]:
         if win.is_iconic or user32.IsIconic(win.hwnd):
-            return ""
+            return "", 0, 0, "iconic"
         whitelist = {s for s in title_tickers if s}
         if not whitelist or not cell.ticker:
-            return ""
+            return "", 0, 0, "empty_whitelist"
         vis_rect = get_visible_frame_rect(win.hwnd, win.rect, win.is_zoomed)
         dpi_sc = max(1.0, float(win.dpi or 96) / 96.0)
         min_grid_y = vis_rect[1] + int(40 * dpi_sc)
@@ -3915,30 +4391,49 @@ class TosGridCacheAndTracker:
         bw = min(int(420 * dpi_sc), max(60, cell.right - bx - 2))
         bh = min(int(210 * dpi_sc), max(40, cell.bottom - by - 2))
         if bw < 60 or bh < 24:
-            return ""
+            return "", 0, 0, "small_crop"
         hits = self._ocr_band_for_window(
             win, bx, by, bw, bh, 3, whitelist, sidecar, hud_exclude_rect, min_y_scr=min_grid_y, prefer_inverted=False
         )
         if not hits:
-            return ""
+            return "", 0, 0, "ocr_no_hits"
         header_cut_y = by + int(125 * dpi_sc)
         same_hits = [h for h in hits if h[2] == cell.ticker]
         other_hits = [h for h in hits if h[2] != cell.ticker and h[1] <= header_cut_y]
         if same_hits:
-            hx, hy, _, _ = sorted(same_hits, key=lambda h: (h[1], h[0]))[0]
+            sib_hy: int | None = None
+            with self._lock:
+                cached_sib = self._grid_cache.get(win.hwnd)
+                if cached_sib is not None and cached_sib[0] == win.rect:
+                    row_ys = [
+                        c0.header_y for c0 in cached_sib[4]
+                        if c0.ocr_confirmed and bool(c0.ticker) and c0.title_idx != cell.title_idx and abs(c0.top - cell.top) <= int(20 * dpi_sc)
+                    ]
+                    if row_ys:
+                        sib_hy = int(round(sum(row_ys) / len(row_ys)))
+            min_bi = int(round(20 * dpi_sc))
+            max_bi = int(round(62 * dpi_sc))
+            if sib_hy is not None:
+                hx, hy, _, _ = min(same_hits, key=lambda h: (abs(h[1] - sib_hy), h[0]))
+                if min_bi <= (sib_hy - hy) <= max_bi:
+                    hy = int(hy + round(44 * dpi_sc))
+            elif len(same_hits) >= 2 and (max(h[1] for h in same_hits) - min(h[1] for h in same_hits)) >= min_bi:
+                hx, hy, _, _ = sorted(same_hits, key=lambda h: (-h[1], h[0]))[0]
+            else:
+                hx, hy, _, _ = sorted(same_hits, key=lambda h: (h[1], h[0]))[0]
             with self._lock:
                 cached = self._grid_cache.get(win.hwnd)
-                if cached is not None and cached[0] == win.rect and cached[2] == tuple(title_tickers):
+                if cached is not None and cached[0] == win.rect and len(cached[2]) == len(title_tickers):
                     upd = [
                         GridCellRect(
                             c0.left, c0.top, c0.right, c0.bottom,
-                            c0.ticker, hx, hy, True, c0.title_idx, c0.raw_slot, True,
+                            c0.ticker, int(hx), int(hy), True, c0.title_idx, c0.raw_slot, True,
                         )
-                        if (c0.left == cell.left and c0.top == cell.top and c0.ticker == cell.ticker) else c0
+                        if (c0.title_idx == cell.title_idx and c0.ticker == cell.ticker) else c0
                         for c0 in cached[4]
                     ]
                     self._grid_cache[win.hwnd] = (cached[0], cached[1], cached[2], cached[3], upd, cached[5], time.monotonic(), cached[7])
-            return cell.ticker
+            return cell.ticker, int(hx), int(hy), ""
         if other_hits:
             record_trace(
                 f"TOS_GRID_INVALIDATED hwnd=0x{win.hwnd:X} expected={cell.ticker} saw={other_hits[0][2]}",
@@ -3946,7 +4441,14 @@ class TosGridCacheAndTracker:
             )
             with self._lock:
                 self._grid_cache.pop(win.hwnd, None)
-        return ""
+            return "", 0, 0, f"other_hit:{other_hits[0][2]}"
+        return "", 0, 0, "ocr_missed_target"
+
+    def _verify_or_invalidate_cell_sync(
+        self, win: WindowInfo, title_tickers: list[str], cell: GridCellRect,
+        sidecar: UiaOcrSidecar, hud_exclude_rect: tuple[int, int, int, int] | None,
+    ) -> str:
+        return self._verify_or_invalidate_cell_sync_ex(win, title_tickers, cell, sidecar, hud_exclude_rect)[0]
 
     def _scan_grid_synchronously(
         self,
@@ -4387,6 +4889,98 @@ class TosGridCacheAndTracker:
         _, sym, det = self.resolve_grid_at_cursor_ex(win, cursor_pt, sidecar, hud_exclude_rect=hud_exclude_rect)
         return sym, det
 
+    def get_or_scan_locked_cells(
+        self,
+        win: WindowInfo,
+        sidecar: UiaOcrSidecar | None,
+        hud_exclude_rect: tuple[int, int, int, int] | None = None,
+    ) -> tuple[list[GridCellRect], bool]:
+        """Returns `(cells, layout_locked)`, scanning synchronously only if cache isn't locked yet."""
+        if win.is_iconic or user32.IsIconic(win.hwnd):
+            return [], False
+        t_list, raw_slots, trusted = self._parse_window_slots(win.hwnd, win.title)
+        if not trusted or len(t_list) < 2:
+            return [], False
+        t_tup = tuple(t_list)
+        raw_tup = tuple(raw_slots)
+        with self._lock:
+            cached = self._grid_cache.get(win.hwnd)
+            if cached is not None and cached[0] == win.rect and cached[1] == win.dpi and len(cached[2]) == len(t_tup):
+                if cached[7]:
+                    cells = cached[4]
+                    if cached[2] != t_tup or cached[3] != raw_tup:
+                        proj = self._project_cells_in_place(cells, t_tup, raw_tup)
+                        if proj is not None:
+                            cells = proj
+                            self._grid_cache[win.hwnd] = (
+                                cached[0], cached[1], t_tup, raw_tup, cells, cached[5], cached[6], True,
+                            )
+                    return list(cells), True
+        if sidecar is None or not any(t_list):
+            return [], False
+        cells = self._scan_grid_synchronously(
+            win, t_list, sidecar, hud_exclude_rect,
+            abort_on_fg=False, allow_full_sweep=True, raw_slots=raw_slots, force_rescan=True,
+        )
+        with self._lock:
+            cached2 = self._grid_cache.get(win.hwnd)
+            if cached2 is not None and cached2[0] == win.rect and len(cached2[4]) == len(t_tup):
+                return list(cached2[4]), bool(cached2[7])
+        return list(cells), False
+
+    def confirm_cell_header_ex(
+        self,
+        win: WindowInfo,
+        cell: GridCellRect,
+        sidecar: UiaOcrSidecar | None,
+        hud_exclude_rect: tuple[int, int, int, int] | None = None,
+    ) -> tuple[GridCellRect | None, str]:
+        """
+        Synchronously confirms a single unanchored cell header via targeted OCR and returns
+        `(confirmed_cell_or_none, fail_reason)` directly without depending on `_grid_cache` readback.
+        """
+        if cell.ocr_confirmed and bool(cell.ticker):
+            return cell, ""
+        if win.is_iconic or user32.IsIconic(win.hwnd):
+            return None, "iconic"
+        if sidecar is None:
+            return None, "no_sidecar"
+        if not cell.ticker:
+            return None, "empty_cell_ticker"
+        live_title = get_window_text(win.hwnd) or win.title
+        win_live = (
+            win
+            if live_title == win.title
+            else WindowInfo(
+                win.hwnd, win.pid, win.exe_name, win.exe_path, win.class_name,
+                live_title, win.rect, win.dpi, win.is_iconic, win.is_zoomed, win.is_elevated, win.has_owner,
+            )
+        )
+        t_list, _raw_slots, trusted = self._parse_window_slots(win_live.hwnd, win_live.title)
+        if not trusted or not any(t_list):
+            return None, "untrusted_title"
+        sym, hx, hy, reason = self._verify_or_invalidate_cell_sync_ex(
+            win_live, t_list, cell, sidecar, hud_exclude_rect,
+        )
+        if not sym:
+            return None, (reason or "ocr_unconfirmed")
+        return (
+            GridCellRect(
+                cell.left, cell.top, cell.right, cell.bottom,
+                sym, int(hx), int(hy), True, cell.title_idx, cell.raw_slot, True,
+            ),
+            "",
+        )
+
+    def confirm_cell_header(
+        self,
+        win: WindowInfo,
+        cell: GridCellRect,
+        sidecar: UiaOcrSidecar | None,
+        hud_exclude_rect: tuple[int, int, int, int] | None = None,
+    ) -> GridCellRect | None:
+        return self.confirm_cell_header_ex(win, cell, sidecar, hud_exclude_rect=hud_exclude_rect)[0]
+
     def format_grid_diagnostics(self, wins: list[WindowInfo]) -> list[str]:
         lines: list[str] = []
         by_hwnd = {w.hwnd: w for w in wins}
@@ -4543,17 +5137,7 @@ def grab_tos_2pass(
             time.sleep(0.018)
             send_vk_chord_atomic(VK_CONTROL, VK_INSERT, key_extended=True, expected_hwnd=cal_hwnd, label="Ctrl+Insert")
 
-        t2 = time.perf_counter()
-        raw2: str | None = None
-        opid2 = 0
-        c2_ok = False
-        while (time.perf_counter() - t2) < 0.28:
-            cs = int(user32.GetClipboardSequenceNumber())
-            if cs != seq1:
-                last_seq = cs
-                c2_ok, raw2, opid2, _ = read_clipboard_unicode(max_bytes=256)
-                break
-            time.sleep(0.014)
+        c2_ok, raw2, opid2, last_seq = _read_clipboard_after_seq_change(seq1, timeout=0.28, max_bytes=256)
 
         with HardwareInputGuard():
             if int(user32.GetForegroundWindow() or 0) == cal_hwnd:
@@ -4569,6 +5153,1523 @@ def grab_tos_2pass(
         return "", f"TOS grab aborted: {fe}", last_seq
     finally:
         _restore_prev_clip()
+
+
+# ==============================================================================
+# 11B. TOS THUMBNAIL LEDGER CLEAR ('0' + ENTER) & RED-1 WATCHLIST SYNC
+# ==============================================================================
+@dataclass
+class ClearThumbnailsResult:
+    ok: bool
+    cleared: list[str]
+    skipped_zero: int
+    failed: list[str]
+    aborted: bool
+    message: str
+
+
+@dataclass
+class WatchlistSyncResult:
+    ok: bool
+    synced: list[str]
+    already_present: list[str]
+    remaining: list[str]
+    last_red1_symbol: str
+    message: str
+
+
+def _check_calibrated_window_geometry(
+    hwnd: int,
+    label: str,
+    saved_maximized: bool | None,
+    saved_dpi: int,
+    saved_rect: list | None,
+    *,
+    size_tol: int = 6,
+) -> tuple[wintypes.RECT | None, str]:
+    if saved_maximized is not None and bool(user32.IsZoomed(hwnd)) != bool(saved_maximized):
+        return None, f"{label}: max state changed — re-pick in ⚙"
+    cur_dpi = get_window_dpi(hwnd)
+    if saved_dpi > 0 and cur_dpi != saved_dpi:
+        return None, f"{label}: DPI changed — re-pick in ⚙"
+    rc = wintypes.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(rc))
+    cur_w, cur_h = int(rc.right - rc.left), int(rc.bottom - rc.top)
+    if isinstance(saved_rect, list) and len(saved_rect) == 4:
+        if abs(cur_w - int(saved_rect[2])) > size_tol or abs(cur_h - int(saved_rect[3])) > size_tol:
+            return None, f"{label}: resized ({cur_w}x{cur_h}) — re-pick in ⚙"
+    return rc, ""
+
+
+def find_tos_thumbnail_grid_window(
+    config: dict,
+    all_windows: list[WindowInfo] | None = None,
+) -> tuple[WindowInfo | None, list[str], list[str], str]:
+    """
+    Locates the visible non-Main Thinkorswim Flexible Grid matching `thumbnail_grid_slots`
+    (default 8), ignoring single-ticker/all-identical MTF grids (`VWAV, VWAV, VWAV`).
+    Returns `(win_or_none, equity_slots, raw_slots, err_or_empty)`.
+    """
+    target_slots = max(2, min(16, int(config.get("thumbnail_grid_slots") or 8)))
+    wins = all_windows if all_windows is not None else enum_visible_top_windows()
+    saved_main_rect = config.get("tos_window_rect")
+    saved_thumb_rect = config.get("tos_thumb_window_rect")
+    cands: list[tuple[int, int, WindowInfo, list[str], list[str]]] = []
+
+    for w in wins:
+        if classify_exe_and_class(w.exe_name, w.exe_path, w.class_name, include_webull=False) != "tos":
+            continue
+        if w.is_iconic:
+            continue
+        raw_slots, trusted = extract_tos_raw_title_slots(w.title)
+        if not trusted or len(raw_slots) != target_slots:
+            continue
+        slots = [_parse_tos_grid_equity_slot(tok) for tok in raw_slots]
+        active = [s for s in slots if s]
+        if isinstance(saved_main_rect, list) and len(saved_main_rect) == 4:
+            if abs(w.rect[0] - int(saved_main_rect[0])) <= 12 and abs(w.rect[1] - int(saved_main_rect[1])) <= 12 and abs(w.rect[2] - int(saved_main_rect[2])) <= 12:
+                continue
+        exact_cal_rect = False
+        rect_score = 0
+        if isinstance(saved_thumb_rect, list) and len(saved_thumb_rect) == 4:
+            size_ok = abs(w.rect[2] - int(saved_thumb_rect[2])) <= 12 and abs(w.rect[3] - int(saved_thumb_rect[3])) <= 12
+            pos_ok = abs(w.rect[0] - int(saved_thumb_rect[0])) <= 24 and abs(w.rect[1] - int(saved_thumb_rect[1])) <= 24
+            if size_ok and pos_ok:
+                exact_cal_rect = True
+                rect_score = -2
+            elif size_ok:
+                rect_score = -1
+        # Skip multi-timeframe identical-symbol grids unless exact calibrated thumbnail rect matches
+        if len(active) >= 2 and len(set(active)) == 1 and not exact_cal_rect:
+            record_trace(f"THUMB_GRID_SKIP_MTF hwnd=0x{w.hwnd:X} rect={w.rect} active={active}")
+            continue
+        cands.append((rect_score, -(w.rect[2] * w.rect[3]), w, slots, raw_slots))
+
+    if not cands:
+        return None, [], [], f"Open your {target_slots}-chart TOS grid (not minimized)"
+    cands.sort(key=lambda t: (t[0], t[1]))
+    _, _, win_obj, slots, raw_slots = cands[0]
+    return win_obj, slots, raw_slots, ""
+
+
+def clear_tos_thumbnail_slots(
+    config: dict,
+    grid_tracker: TosGridCacheAndTracker,
+    sidecar: UiaOcrSidecar | None,
+    *,
+    all_windows: list[WindowInfo] | None = None,
+    hud_exclude_rect: tuple[int, int, int, int] | None = None,
+    restore_focus_hwnd: int = 0,
+    cancel_check=None,
+    on_progress=None,
+) -> ClearThumbnailsResult:
+    """
+    Safely clears all non-`'0'` equity slots in the calibrated N-slot TOS Flexible Grid by
+    clicking each cell's header-anchored symbol box, verifying `Ctrl+Insert == slot_ticker`,
+    and only then pasting `'0'` + `Enter` (releasing BlockInput between cells for Esc abort).
+    """
+    wins = all_windows if all_windows is not None else enum_visible_top_windows()
+    grid_win, slots, raw_slots, err = find_tos_thumbnail_grid_window(config, all_windows=wins)
+    if grid_win is None:
+        return ClearThumbnailsResult(False, [], 0, [], False, err)
+
+    non_zero_init = [i for i, tok in enumerate(raw_slots) if tok not in ("", "0")]
+    if not non_zero_init:
+        return ClearThumbnailsResult(True, [], len(raw_slots), [], False, f"All {len(raw_slots)} thumbnails are already '0' ✓")
+
+    raw_dx = int(config.get("tos_thumb_box_dx") or 0)
+    raw_dy = int(config.get("tos_thumb_box_dy") or 0)
+    if raw_dx <= 0:
+        return ClearThumbnailsResult(False, [], 0, [], False, "Pick Thumbnail #1 Box in ⚙ first!")
+
+    if has_modal_or_popup(grid_win.hwnd, "tos"):
+        return ClearThumbnailsResult(False, [], 0, [], False, "Close open TOS dialog first!")
+
+    cells, locked = grid_tracker.get_or_scan_locked_cells(grid_win, sidecar, hud_exclude_rect=hud_exclude_rect)
+    if not locked or len(cells) != len(raw_slots):
+        return ClearThumbnailsResult(
+            False, [], 0, [], False,
+            "Could not lock thumbnail grid headers — bring grid to front & retry",
+        )
+
+    cur_dpi = get_window_dpi(grid_win.hwnd) or int(grid_win.dpi or 96)
+    saved_dpi = int(config.get("tos_thumb_window_dpi") or 0) or cur_dpi
+    scale_ratio = float(cur_dpi) / float(max(72, saved_dpi))
+    dpi_sc = max(1.0, float(cur_dpi) / 96.0)
+    eff_dx = int(round(raw_dx * scale_ratio))
+    eff_dy = int(round(raw_dy * scale_ratio))
+    dy_lo = -int(round(56 * dpi_sc))
+    dy_hi = int(round(36 * dpi_sc))
+    if not (dy_lo <= eff_dy <= dy_hi):
+        return ClearThumbnailsResult(False, [], 0, [], False, "Thumbnail #1 offset out of range — re-pick in ⚙!")
+
+    prev_fg_hwnd = int(user32.GetForegroundWindow() or 0)
+    if not focus_window_no_alt(grid_win.hwnd, max_attempts=12) or not wait_for_stable_foreground(
+        grid_win.hwnd, settle_ms=110, max_total_ms=650
+    ):
+        return ClearThumbnailsResult(False, [], 0, [], False, "Could not focus thumbnail grid!")
+
+    if has_modal_or_popup(grid_win.hwnd, "tos"):
+        return ClearThumbnailsResult(False, [], 0, [], False, "TOS dialog appeared — aborted")
+
+    saved_ok, saved_txt, _, saved_is_txt = read_clipboard_unicode(max_bytes=16384)
+    clip_dirty = False
+    cleared: list[str] = []
+    skipped_zero = 0
+    failed: list[str] = []
+    aborted = False
+    abort_msg = ""
+    last_cleared_popup_ctx = None
+
+    other_tos_zero_counts = {
+        w.hwnd: sum(1 for r in extract_tos_raw_title_slots(get_window_text(w.hwnd))[0] if r == "0")
+        for w in wins
+        if w.hwnd != grid_win.hwnd
+        and classify_exe_and_class(w.exe_name, w.exe_path, w.class_name, include_webull=False) == "tos"
+    }
+
+    vis_left, vis_top, _, _ = get_visible_frame_rect(grid_win.hwnd, grid_win.rect, grid_win.is_zoomed)
+    min_chrome_y = int(vis_top + round(42 * dpi_sc))
+    ordered_cells = sorted(cells, key=lambda c: c.title_idx)
+    total_todo = sum(1 for c in ordered_cells if raw_slots[c.title_idx] not in ("", "0"))
+    done_idx = 0
+    row_proven_hdr_y: list[tuple[int, int]] = []
+
+    try:
+        for cell in ordered_cells:
+            if _is_morning_canceled(cancel_check):
+                aborted = True
+                abort_msg = "Canceled by Esc"
+                break
+
+            cur_title = get_window_text(grid_win.hwnd)
+            cur_raw, cur_tr = extract_tos_raw_title_slots(cur_title)
+            if not cur_tr or len(cur_raw) != len(ordered_cells):
+                aborted = True
+                abort_msg = "Thumbnail grid title changed unexpectedly"
+                break
+
+            cur_tok = cur_raw[cell.title_idx]
+            if cur_tok in ("", "0"):
+                skipped_zero += 1
+                continue
+
+            cur_sym = _parse_tos_grid_equity_slot(cur_tok)
+            if not cur_sym:
+                failed.append(f"#{cell.title_idx + 1}({cur_tok[:8]})")
+                continue
+
+            done_idx += 1
+            if callable(on_progress):
+                try:
+                    on_progress(done_idx, total_todo, cur_sym)
+                except Exception:
+                    pass
+
+            if cell.ticker != cur_sym or cell.raw_slot != cur_tok:
+                cell = GridCellRect(
+                    cell.left, cell.top, cell.right, cell.bottom,
+                    cur_sym, cell.header_x, cell.header_y, cell.verified, cell.title_idx, cur_tok, False,
+                )
+
+            win_cur = WindowInfo(
+                grid_win.hwnd, grid_win.pid, grid_win.exe_name, grid_win.exe_path,
+                grid_win.class_name, cur_title, grid_win.rect,
+                cur_dpi, False, bool(user32.IsZoomed(grid_win.hwnd)), grid_win.is_elevated, grid_win.has_owner,
+            )
+
+            if not cell.ocr_confirmed or not cell.ticker:
+                conf_cell, fail_why = grid_tracker.confirm_cell_header_ex(
+                    win_cur, cell, sidecar, hud_exclude_rect=hud_exclude_rect,
+                )
+                if conf_cell is not None and conf_cell.ocr_confirmed:
+                    cell = conf_cell
+                else:
+                    prov_hy = next(
+                        (phy for rtop, phy in row_proven_hdr_y if abs(rtop - cell.top) <= 2),
+                        None,
+                    )
+                    if prov_hy is not None:
+                        record_trace(
+                            f"THUMB_CLEAR_HDR_FALLBACK sym={cur_sym} tidx={cell.title_idx} "
+                            f"why={fail_why} prov_hdr_y={prov_hy}",
+                            level="WARN",
+                        )
+                        cell = GridCellRect(
+                            cell.left, cell.top, cell.right, cell.bottom,
+                            cur_sym, cell.header_x, int(prov_hy), True, cell.title_idx, cur_tok, True,
+                        )
+                    else:
+                        record_trace(
+                            f"THUMB_CLEAR_SKIP_UNANCHORED sym={cur_sym} tidx={cell.title_idx} why={fail_why} "
+                            f"rect=({cell.left},{cell.top},{cell.right},{cell.bottom}) est_hdr_y={cell.header_y}",
+                            level="WARN",
+                        )
+                        failed.append(f"{cur_sym}(hdr unconfirmed)")
+                        continue
+
+            click_x = int(max(cell.left, vis_left) + eff_dx)
+            if not (cell.left + 2 <= click_x <= cell.right - 8):
+                record_trace(
+                    f"THUMB_CLEAR_BOUNDS_FAIL sym={cur_sym} tidx={cell.title_idx} click_x={click_x} "
+                    f"eff_d=({eff_dx},{eff_dy}) hdr_y={cell.header_y} conf={cell.ocr_confirmed} "
+                    f"cell=({cell.left},{cell.top},{cell.right},{cell.bottom})",
+                    level="WARN",
+                )
+                failed.append(f"{cur_sym}(header bounds)")
+                continue
+
+            def _valid_y(cy: int) -> bool:
+                return (cy >= min_chrome_y) and (cell.top + 2 <= cy <= cell.bottom - int(20 * dpi_sc))
+
+            y1 = int(cell.header_y + eff_dy)
+            cand_ys: list[int] = []
+            if _valid_y(y1):
+                cand_ys.append(y1)
+            if eff_dy <= -int(round(26 * dpi_sc)):
+                y2 = int(cell.header_y + eff_dy + round(44 * dpi_sc))
+                tb_lo = int(cell.header_y - round(34 * dpi_sc))
+                tb_hi = int(cell.header_y - round(8 * dpi_sc))
+                box_max_y = int(vis_top + round(78 * dpi_sc)) if cell.top <= vis_top else int(cell.top + round(34 * dpi_sc))
+                if _valid_y(y2) and not (tb_lo <= y2 <= tb_hi) and y2 <= box_max_y and y2 not in cand_ys:
+                    cand_ys.append(y2)
+
+            if not cand_ys:
+                record_trace(
+                    f"THUMB_CLEAR_BOUNDS_FAIL sym={cur_sym} tidx={cell.title_idx} y1={y1} min_y={min_chrome_y} "
+                    f"eff_d=({eff_dx},{eff_dy}) hdr_y={cell.header_y} conf={cell.ocr_confirmed} "
+                    f"cell=({cell.left},{cell.top},{cell.right},{cell.bottom})",
+                    level="WARN",
+                )
+                failed.append(f"{cur_sym}(header bounds)")
+                continue
+
+            matched_ctx = None
+            rb_sym = ""
+            for cy in cand_ys[:2]:
+                hit = user32.WindowFromPoint(wintypes.POINT(click_x, cy))
+                if (user32.GetAncestor(hit, GA_ROOT) if hit else 0) != grid_win.hwnd:
+                    aborted = True
+                    abort_msg = f"Tile {cur_sym} covered by another window"
+                    break
+
+                pre_hwnds = set(snapshot_process_popups(grid_win.hwnd, grid_win.pid).keys())
+                popup_ctx = (grid_win.pid, pre_hwnds, click_x, cy)
+
+                _, seq0 = write_clipboard_unicode("", exclude_from_history=True)
+                clip_dirty = True
+                with HardwareInputGuard():
+                    click_screen_point_safe(click_x, cy, expected_hwnd=grid_win.hwnd, restore_cursor=True)
+                    send_vk_tap_atomic(VK_HOME, extended=True, expected_hwnd=grid_win.hwnd, label="Home", allow_popup_ctx=popup_ctx)
+                    time.sleep(0.016)
+                    send_vk_chord_atomic(VK_SHIFT, VK_END, key_extended=True, expected_hwnd=grid_win.hwnd, label="Shift+End", allow_popup_ctx=popup_ctx)
+                    time.sleep(0.016)
+                    send_vk_chord_atomic(VK_CONTROL, VK_INSERT, key_extended=True, expected_hwnd=grid_win.hwnd, label="Ctrl+Insert", allow_popup_ctx=popup_ctx)
+
+                c_ok, raw_rb, _, _ = _read_clipboard_after_seq_change(seq0, timeout=0.24, max_bytes=256)
+                rb_sym = parse_tos_ticker(raw_rb or "") if (c_ok and raw_rb) else ""
+                if rb_sym == cur_sym:
+                    matched_ctx = popup_ctx
+                    row_proven_hdr_y.append((cell.top, cell.header_y))
+                    break
+                if int(user32.GetForegroundWindow() or 0) == grid_win.hwnd:
+                    with HardwareInputGuard():
+                        if int(user32.GetForegroundWindow() or 0) == grid_win.hwnd:
+                            send_vk_tap_atomic(VK_ESCAPE, expected_hwnd=grid_win.hwnd, label="Escape", allow_popup_ctx=popup_ctx)
+                time.sleep(0.035)
+                if inspect_new_process_popups(grid_win.hwnd, grid_win.pid, pre_hwnds, click_x, cy)[0] != "none":
+                    aborted = True
+                    abort_msg = f"Popup opened on tile {cur_sym} — aborted"
+                    break
+                if rb_sym:
+                    break
+
+            if aborted:
+                break
+            if matched_ctx is None:
+                failed.append(f"{cur_sym}(read:{rb_sym or 'empty'})")
+                continue
+            popup_ctx = matched_ctx
+
+            if _is_morning_canceled(cancel_check):
+                if int(user32.GetForegroundWindow() or 0) == grid_win.hwnd:
+                    with HardwareInputGuard():
+                        if int(user32.GetForegroundWindow() or 0) == grid_win.hwnd:
+                            send_vk_tap_atomic(VK_ESCAPE, expected_hwnd=grid_win.hwnd, label="Escape", allow_popup_ctx=popup_ctx)
+                aborted = True
+                abort_msg = "Canceled by Esc"
+                break
+
+            grid_tracker.record_own_push("0")
+            write_clipboard_unicode("0", exclude_from_history=True)
+            clip_dirty = True
+            with HardwareInputGuard():
+                send_vk_tap_atomic(VK_HOME, extended=True, expected_hwnd=grid_win.hwnd, label="Home", allow_popup_ctx=popup_ctx)
+                time.sleep(0.016)
+                send_vk_chord_atomic(VK_SHIFT, VK_END, key_extended=True, expected_hwnd=grid_win.hwnd, label="Shift+End", allow_popup_ctx=popup_ctx)
+                time.sleep(0.016)
+                send_vk_chord_atomic(VK_SHIFT, VK_INSERT, key_extended=True, expected_hwnd=grid_win.hwnd, label="Shift+Insert", allow_popup_ctx=popup_ctx)
+                time.sleep(0.070)
+                send_vk_tap_atomic(VK_RETURN, extended=False, expected_hwnd=grid_win.hwnd, label="Enter", allow_popup_ctx=popup_ctx)
+
+            slot_zeroed = False
+            link_trip = ""
+            for _ent_try in range(2):
+                t_wait = time.perf_counter()
+                while (time.perf_counter() - t_wait) < 0.28:
+                    time.sleep(0.025)
+                    p_title = get_window_text(grid_win.hwnd)
+                    p_raw, p_tr = extract_tos_raw_title_slots(p_title)
+                    if p_tr and len(p_raw) == len(ordered_cells):
+                        sib_changed = any(j != cell.title_idx and p_raw[j] != cur_raw[j] for j in range(len(p_raw)))
+                        if sib_changed:
+                            link_trip = "sibling slot changed (thumbnail appears color-linked!)"
+                            break
+                        if p_raw[cell.title_idx] == "0":
+                            slot_zeroed = True
+                            break
+                if slot_zeroed or link_trip or _ent_try == 1:
+                    break
+                if has_modal_or_popup(grid_win.hwnd, "tos") or int(user32.GetForegroundWindow() or 0) != grid_win.hwnd:
+                    break
+                grid_tracker.record_own_push("0")
+                with HardwareInputGuard():
+                    if int(user32.GetForegroundWindow() or 0) == grid_win.hwnd:
+                        send_vk_tap_atomic(VK_RETURN, extended=False, expected_hwnd=grid_win.hwnd, label="Enter", allow_popup_ctx=popup_ctx)
+
+            for oh, prev_z in other_tos_zero_counts.items():
+                if user32.IsWindow(oh):
+                    o_raw, o_tr = extract_tos_raw_title_slots(get_window_text(oh))
+                    if o_tr and sum(1 for r in o_raw if r == "0") > prev_z:
+                        link_trip = "another TOS window changed to '0' (thumbnail appears color-linked!)"
+                        break
+
+            if link_trip:
+                aborted = True
+                abort_msg = f"Stopped after {cur_sym}: {link_trip}"
+                break
+
+            if slot_zeroed:
+                cleared.append(cur_sym)
+                last_cleared_popup_ctx = popup_ctx
+                win_now = WindowInfo(
+                    grid_win.hwnd, grid_win.pid, grid_win.exe_name, grid_win.exe_path,
+                    grid_win.class_name, get_window_text(grid_win.hwnd), grid_win.rect,
+                    cur_dpi, False, bool(user32.IsZoomed(grid_win.hwnd)), grid_win.is_elevated, grid_win.has_owner,
+                )
+                grid_tracker.observe_tos_window(win_now)
+            else:
+                failed.append(f"{cur_sym}(title stayed {cur_tok})")
+            time.sleep(0.045)
+
+        if not aborted and cleared:
+            # Close any lingering '0' lookup dropdown and blur the final cleared tile's symbol box
+            # (tiles 1..N-1 blur naturally when the next tile is clicked; the last tile otherwise keeps focus).
+            try:
+                time.sleep(0.120)
+                if int(user32.GetForegroundWindow() or 0) == grid_win.hwnd and not has_modal_or_popup(grid_win.hwnd, "tos"):
+                    with HardwareInputGuard():
+                        if int(user32.GetForegroundWindow() or 0) == grid_win.hwnd:
+                            send_vk_tap_atomic(
+                                VK_ESCAPE,
+                                expected_hwnd=grid_win.hwnd,
+                                label="Escape",
+                                allow_popup_ctx=last_cleared_popup_ctx,
+                            )
+                    time.sleep(0.035)
+                blur_hwnd = (
+                    prev_fg_hwnd
+                    if (
+                        prev_fg_hwnd
+                        and prev_fg_hwnd != grid_win.hwnd
+                        and user32.IsWindow(prev_fg_hwnd)
+                        and user32.IsWindowVisible(prev_fg_hwnd)
+                    )
+                    else (
+                        restore_focus_hwnd
+                        if (restore_focus_hwnd and restore_focus_hwnd != grid_win.hwnd and user32.IsWindow(restore_focus_hwnd))
+                        else 0
+                    )
+                )
+                if blur_hwnd:
+                    focus_window_no_alt(blur_hwnd, max_attempts=4)
+            except FocusLostError:
+                pass
+    except FocusLostError as fe:
+        aborted = True
+        abort_msg = str(fe)
+    except Exception as e:
+        aborted = True
+        abort_msg = str(e)
+    finally:
+        if clip_dirty and saved_ok and saved_is_txt and saved_txt is not None:
+            try:
+                write_clipboard_unicode(saved_txt, exclude_from_history=True)
+            except Exception:
+                pass
+
+    if aborted:
+        msg = f"Cleared {len(cleared)} tile(s) — {abort_msg}"
+        record_trace(f"THUMB_CLEAR ABORT cleared={cleared} failed={failed} reason={abort_msg!r}", level="WARN")
+        return ClearThumbnailsResult(False, cleared, skipped_zero, failed, True, msg)
+    if failed:
+        msg = f"Cleared {len(cleared)} tile(s), skipped {len(failed)}: {', '.join(failed[:3])}"
+        record_trace(f"THUMB_CLEAR PARTIAL cleared={cleared} failed={failed}", level="WARN")
+        return ClearThumbnailsResult(False, cleared, skipped_zero, failed, False, msg)
+    msg = f"Cleared {len(cleared)} thumbnail(s) to '0' ✓"
+    record_trace(f"THUMB_CLEAR OK cleared={cleared} skipped_zero={skipped_zero}")
+    return ClearThumbnailsResult(True, cleared, skipped_zero, [], False, msg)
+
+
+def _group_ocr_words_into_lines(ocr_res: dict, bx: int, by: int, dpi_sc: float) -> list[dict]:
+    """Reconstructs left-to-right OCR lines from `words_inverted` + `words_normal`."""
+    raw_items: list[tuple[int, int, int, int, str]] = []
+    seen: set[tuple[int, int, str]] = set()
+    for pkey in ("words_inverted", "words_normal"):
+        for item in ocr_res.get(pkey) or []:
+            if not isinstance(item, dict):
+                continue
+            txt = str(item.get("text") or "").strip()
+            rc = item.get("rect") or [0, 0, 0, 0]
+            if not txt or not (isinstance(rc, list) and len(rc) == 4):
+                continue
+            x = int(round(bx + float(rc[0])))
+            y = int(round(by + float(rc[1])))
+            w = max(1, int(round(float(rc[2]))))
+            h = max(1, int(round(float(rc[3]))))
+            key = (x // 4, y // 4, txt.upper())
+            if key not in seen:
+                seen.add(key)
+                raw_items.append((x, y, w, h, txt))
+
+    y_tol = max(6, int(round(7 * dpi_sc)))
+    raw_items.sort(key=lambda t: (t[1], t[0]))
+    lines: list[dict] = []
+    for x, y, w, h, txt in raw_items:
+        yc = y + h * 0.5
+        placed = False
+        for ln in reversed(lines):
+            if abs(yc - ln["yc"]) <= y_tol:
+                ln["words"].append((x, y, w, h, txt))
+                n = len(ln["words"])
+                ln["yc"] = (ln["yc"] * (n - 1) + yc) / n
+                placed = True
+                break
+        if not placed:
+            lines.append({"yc": yc, "words": [(x, y, w, h, txt)]})
+    for ln in lines:
+        ln["words"].sort(key=lambda t: t[0])
+        ln["text"] = " ".join(w[4] for w in ln["words"])
+    return lines
+
+
+_WL_NUM_TOKEN_RE = re.compile(r"^[+\-$]?\d+(?:[.,]\d+)+%?$|^[+\-]\d+(?:\.\d+)?%$")
+
+
+def _levenshtein_le1(a: str, b: str) -> bool:
+    """Returns True iff edit distance between lowercase strings `a` and `b` is <= 1."""
+    if a == b:
+        return True
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 1:
+        return False
+    if la == lb:
+        return sum(1 for ca, cb in zip(a, b) if ca != cb) <= 1
+    if la > lb:
+        a, b = b, a
+        la, lb = lb, la
+    i = j = diffs = 0
+    while i < la and j < lb:
+        if a[i] == b[j]:
+            i += 1
+            j += 1
+        else:
+            diffs += 1
+            if diffs > 1:
+                return False
+            j += 1
+    return True
+
+
+def _line_matches_watchlist_name(text_lower: str, target_lower: str) -> bool:
+    """Strict + allowlist-guarded fuzzy (dist<=1) Watchlist gadget header matcher."""
+    if not text_lower or not target_lower:
+        return False
+    if any(noise in text_lower for noise in ("pointer", "style", "1m", "5m")):
+        return False
+    if target_lower in text_lower:
+        return True
+    words = re.findall(r"[a-z0-9]+", text_lower)
+    has_wl_prefix = any(w == "watchlist" or _levenshtein_le1(w, "watchlist") for w in words)
+    return has_wl_prefix and len(target_lower) >= 4 and any(
+        _levenshtein_le1(w, target_lower) for w in words
+    )
+
+
+_WL_CASEFOLD_STOPWORDS = frozenset({
+    "SYMBOL", "SYM", "MARK", "LAST", "NET", "CHG", "VOL", "BID", "ASK",
+    "DAILY", "WATCHLIST", "EMPTY", "NONE", "LOADING", "TOTAL",
+    "ACCOUNT", "CURRENT", "OVERALL", "INTRADAY",
+})
+
+_WL_SINGLE_CHAR_CONFUSIONS = frozenset({
+    ("D", "O"), ("O", "D"),
+    ("I", "L"), ("L", "I"),
+    ("I", "J"), ("J", "I"),
+    ("L", "J"), ("J", "L"),
+    ("M", "N"), ("N", "M"),
+})
+
+
+def _parse_watchlist_col0_ticker(raw_tok: str, *, allow_title_case: bool = False) -> str:
+    """
+    Parses an equity ticker from TOS Watchlist Column 0:
+      - Normalizes en/em/minus dashes and joins spurious OCR internal hyphens (`'NX-AT'` -> `'NXAT'`)
+        only when the suffix is 2+ uppercase letters and total length <= 5 (preserving class shares `'BRK-B'` -> `'BRK.B'`).
+      - Strict uppercase + safe `0->O` / `1->I` digit repair (never blocks real uppercase tickers like SYM/NET).
+      - Optional Title-case alpha folding (`'Jem'` -> `'JEM'`, never folding ambiguous lowercase `'l'`)
+        strictly when `allow_title_case=True` (`mark_hdr_left` confirmed narrow Column-0 bounds) and
+        filtered against `_WL_CASEFOLD_STOPWORDS`.
+    """
+    norm_tok = (raw_tok or "").replace("\u2013", "-").replace("\u2014", "-").replace("\u2212", "-")
+    cleaned = norm_tok.strip().lstrip("▾▼•*$|,;[]()\"'").rstrip("|,;[]()\"'")
+    m_hyph = re.match(r"^([A-Z]{1,3})-([A-Z]{2,4})$", cleaned)
+    if m_hyph and (len(m_hyph.group(1)) + len(m_hyph.group(2))) <= 5:
+        norm_tok = m_hyph.group(1) + m_hyph.group(2)
+        cleaned = norm_tok
+    cand = parse_strict_uppercase_ticker_token(norm_tok)
+    if cand:
+        base = cand.split(".", 1)[0]
+        if base not in _FREEFORM_OCR_STOPWORDS and base not in _COMPANY_SUFFIX_NOISE:
+            return cand
+    if 2 <= len(cleaned) <= 5 and any("A" <= ch <= "Z" for ch in cleaned):
+        if all(("A" <= ch <= "Z") or ch in ("0", "1", ".") for ch in cleaned):
+            repaired = cleaned.replace("0", "O").replace("1", "I")
+            cand2 = parse_strict_uppercase_ticker_token(repaired)
+            if cand2:
+                base2 = cand2.split(".", 1)[0]
+                if base2 not in _FREEFORM_OCR_STOPWORDS and base2 not in _COMPANY_SUFFIX_NOISE:
+                    return cand2
+        elif (
+            allow_title_case
+            and cleaned.isalpha()
+            and ("A" <= cleaned[0] <= "Z")
+            and ("l" not in cleaned)
+        ):
+            up = cleaned.upper()
+            if (
+                up not in _WL_CASEFOLD_STOPWORDS
+                and up not in _FREEFORM_OCR_STOPWORDS
+                and up not in _COMPANY_SUFFIX_NOISE
+            ):
+                cand3 = parse_valid_ticker(up)
+                if cand3:
+                    return cand3
+    return ""
+
+
+def _is_ocr_confusable_ticker(target_sym: str, ocr_tok: str) -> bool:
+    """
+    Read-only post-commit OCR corroboration for 8pt TOS Watchlist glyph confusions on 3+ char tickers
+    (`0<->O`, `1<->I`, `VV<->W`, `RN<->M`, and conservative single-glyph pairs `D/O`, `I/L/J`, `M/N`).
+    Never used to mutate committed text or skip pre-sync adds.
+    """
+    if not target_sym or not ocr_tok or len(target_sym) < 3:
+        return False
+    t = target_sym.strip().upper()
+    t_norm = t.replace("0", "O").replace("1", "I")
+    o = ocr_tok.strip().upper().replace("0", "O").replace("1", "I")
+    if t == o or t_norm == o:
+        return True
+    if len(t) >= 3:
+        if t.replace("VV", "W") == o.replace("VV", "W"):
+            return True
+        if t.replace("RN", "M") == o.replace("RN", "M"):
+            return True
+        if len(t) == len(o):
+            diffs = [(a, b) for a, b in zip(t, o) if a != b]
+            if len(diffs) == 1 and diffs[0] in _WL_SINGLE_CHAR_CONFUSIONS:
+                return True
+    return False
+
+
+def _scan_watchlist_section_ocr(
+    win: WindowInfo,
+    wl_rel_x: int,
+    wl_rel_y: int,
+    wl_name: str,
+    sidecar: UiaOcrSidecar,
+) -> dict:
+    cur_dpi = get_window_dpi(win.hwnd) or int(win.dpi or 96)
+    dpi_sc = max(1.0, float(cur_dpi) / 96.0)
+    wl, wt, ww, wh = win.rect
+    vis_l, _, _, _ = get_visible_frame_rect(win.hwnd, win.rect, win.is_zoomed)
+    bx = int(max(wl, vis_l))
+    bw = min(int(304 * dpi_sc), max(int(214 * dpi_sc), int((wl + wl_rel_x + 175 * dpi_sc) - bx)), max(80, int((wl + ww - 4) - bx)))
+    by = int(wt + int(28 * dpi_sc))
+    bh = min(max(int(680 * dpi_sc), int(wl_rel_y + 420 * dpi_sc)), int((wt + wh - 8) - by))
+    if bw < 80 or bh < 80:
+        return {"ok": False, "reason": "Sidebar crop bounds invalid"}
+
+    ocr_res = sidecar.ocr_screen_rect(bx, by, bw, bh, scale=3, mode="both", timeout=2.2, pad=18)
+    if not isinstance(ocr_res, dict) or not ocr_res.get("ok"):
+        return {"ok": False, "reason": str(ocr_res.get("error") or "Watchlist OCR failed") if isinstance(ocr_res, dict) else "Watchlist OCR failed"}
+
+    lines = _group_ocr_words_into_lines(ocr_res, bx, by, dpi_sc)
+    target_low = (wl_name or "Daily").strip().lower() or "daily"
+    cal_y_scr = wt + wl_rel_y
+
+    hdr_cands = []
+    for ln in lines:
+        tl = ln["text"].lower()
+        if _line_matches_watchlist_name(tl, target_low):
+            has_wl = ("watchlist" in tl) or any(
+                _levenshtein_le1(w, "watchlist") for w in re.findall(r"[a-z0-9]+", tl)
+            )
+            score = (0 if has_wl else 1, abs(ln["yc"] - (cal_y_scr - 90 * dpi_sc)))
+            if ln["yc"] <= cal_y_scr + 28 * dpi_sc:
+                hdr_cands.append((score, ln))
+    if not hdr_cands:
+        return {"ok": False, "reason": f"'{wl_name}' watchlist header not found in OCR"}
+    hdr_cands.sort(key=lambda t: t[0])
+    hdr_ln = hdr_cands[0][1]
+    y_hdr = float(hdr_ln["yc"])
+
+    col_hdr_y = y_hdr
+    sym_hdr_left: int | None = None
+    mark_hdr_left: int | None = None
+    floor_cands: list[float] = []
+    for ln in lines:
+        yc = float(ln["yc"])
+        tl = ln["text"].lower()
+        if y_hdr + 6 * dpi_sc < yc <= y_hdr + 34 * dpi_sc:
+            if any(k in tl for k in ("sym", "mark", "vol", "last")):
+                col_hdr_y = yc
+                for wx, _wy, _ww, _wh, raw_w in ln["words"]:
+                    w_clean = re.sub(r"[^a-z%]", "", raw_w.lower())
+                    if w_clean.startswith("sym") and sym_hdr_left is None:
+                        sym_hdr_left = int(wx)
+                    elif wx > wl + int(42 * dpi_sc) and any(
+                        w_clean.startswith(p) for p in ("mark", "last", "net", "chg", "bid", "ask", "vol", "%")
+                    ):
+                        mark_hdr_left = int(wx) if mark_hdr_left is None else min(mark_hdr_left, int(wx))
+        elif yc > max(y_hdr + 34 * dpi_sc, cal_y_scr - 24 * dpi_sc):
+            if any(k in tl for k in ("current account", "overall", "intraday", "account info", "watchlist")):
+                floor_cands.append(yc)
+
+    if not floor_cands:
+        return {"ok": False, "reason": "Lower watchlist divider not found in sidebar OCR"}
+    y_floor = min(floor_cands)
+    y_rows_top = col_hdr_y + 8 * dpi_sc
+
+    has_col_bound = mark_hdr_left is not None
+    sym_col_max_x = int(mark_hdr_left - 4 * dpi_sc) if mark_hdr_left is not None else int(wl + 72 * dpi_sc)
+    row_syms: list[tuple[float, str]] = []
+    col0_tokens: set[str] = set()
+    rejected_col0: list[str] = []
+    sym_word_lefts: list[int] = []
+    occupied_row_ys: list[float] = []
+    symbols_seen: set[str] = set()
+    clipped_near_floor = False
+    for ln in lines:
+        yc = float(ln["yc"])
+        if (y_floor - 12 * dpi_sc) <= yc < (y_floor - 3 * dpi_sc):
+            for x, _y, _w, h, raw_w in ln["words"]:
+                if h < 6:
+                    continue
+                al = re.sub(r"[^A-Za-z0-9.]", "", raw_w.strip())
+                if (x <= sym_col_max_x and len(al) >= 2) or _WL_NUM_TOKEN_RE.match(raw_w.strip().strip("|,;[]()\"'")):
+                    clipped_near_floor = True
+                    break
+            continue
+        if not (y_rows_top < yc < y_floor - 12 * dpi_sc):
+            continue
+        row_sym = ""
+        sym_word_x = 0
+        has_num = False
+        for x, _y, _w, h, raw_w in ln["words"]:
+            if h < 7:
+                continue
+            tok = raw_w.strip().lstrip("▾▼•*$|,;[]()\"'")
+            if x <= sym_col_max_x:
+                raw_alnum = re.sub(r"[^A-Za-z0-9.]", "", tok)
+                has_alpha = any(ch.isalpha() for ch in raw_alnum)
+                if 2 <= len(raw_alnum) <= 6 and has_alpha:
+                    col0_tokens.add(raw_alnum.upper())
+                if not row_sym:
+                    cand = _parse_watchlist_col0_ticker(tok, allow_title_case=has_col_bound)
+                    if cand:
+                        row_sym = cand
+                        sym_word_x = int(x)
+                    elif 2 <= len(raw_alnum) <= 6 and has_alpha and raw_alnum not in rejected_col0:
+                        rejected_col0.append(raw_alnum)
+            if _WL_NUM_TOKEN_RE.match(raw_w.strip().strip("|,;[]()\"'")):
+                has_num = True
+        if row_sym:
+            row_syms.append((yc, row_sym))
+            sym_word_lefts.append(sym_word_x)
+            symbols_seen.add(row_sym)
+            col0_tokens.add(row_sym)
+        if row_sym or has_num:
+            occupied_row_ys.append(yc)
+
+    row_syms.sort(key=lambda t: t[0])
+    occupied_row_ys.sort()
+    pitches = [
+        row_syms[i + 1][0] - row_syms[i][0]
+        for i in range(len(row_syms) - 1)
+        if (12.0 * dpi_sc) <= (row_syms[i + 1][0] - row_syms[i][0]) <= (30.0 * dpi_sc)
+    ]
+    if not pitches and len(occupied_row_ys) >= 2:
+        pitches = [
+            occupied_row_ys[i + 1] - occupied_row_ys[i]
+            for i in range(len(occupied_row_ys) - 1)
+            if (12.0 * dpi_sc) <= (occupied_row_ys[i + 1] - occupied_row_ys[i]) <= (30.0 * dpi_sc)
+        ]
+    if pitches:
+        pitches.sort()
+        row_pitch = pitches[len(pitches) // 2]
+    else:
+        row_pitch = 19.0 * dpi_sc
+
+    if row_syms or occupied_row_ys:
+        y_last_sym = float(max([r[0] for r in row_syms] + occupied_row_ys))
+        y_blank = int(round(y_last_sym + row_pitch))
+        has_blank_gap = ((y_floor - y_last_sym) >= (1.5 * row_pitch)) and (y_blank <= int(round(y_floor - 0.85 * row_pitch)))
+    else:
+        y_last_sym = y_rows_top
+        y_blank = int(round(y_rows_top + 10.0 * dpi_sc))
+        has_blank_gap = (y_floor - y_blank) >= (0.9 * row_pitch)
+    if clipped_near_floor:
+        has_blank_gap = False
+
+    sym_left = (
+        sym_hdr_left
+        if sym_hdr_left is not None
+        else (sorted(sym_word_lefts)[len(sym_word_lefts) // 2] if sym_word_lefts else int(wl + 18 * dpi_sc))
+    )
+    if mark_hdr_left is not None and mark_hdr_left > sym_left + int(12 * dpi_sc):
+        sym_click_x = int(round(min(sym_left + 12 * dpi_sc, (sym_left + mark_hdr_left) * 0.5)))
+    else:
+        sym_click_x = int(round(sym_left + 14 * dpi_sc))
+    if wl_rel_x < int(260 * dpi_sc):
+        sym_click_x = max(int(wl + 16 * dpi_sc), min(int(wl + 56 * dpi_sc), sym_click_x))
+
+    return {
+        "ok": True,
+        "hdr_found": True,
+        "floor_found": True,
+        "y_hdr": y_hdr,
+        "y_rows_top": y_rows_top,
+        "y_floor": y_floor,
+        "y_last_sym": y_last_sym,
+        "y_blank": y_blank,
+        "row_pitch": row_pitch,
+        "has_blank_gap": bool(has_blank_gap),
+        "symbols": symbols_seen,
+        "row_syms": row_syms,
+        "occupied_row_ys": occupied_row_ys,
+        "col0_tokens": col0_tokens,
+        "rejected_col0": rejected_col0,
+        "sym_click_x": int(sym_click_x),
+        "mark_hdr_left": mark_hdr_left,
+        "sym_hdr_ok": sym_hdr_left is not None,
+        "bx": int(bx),
+        "scale_used": int(ocr_res.get("scale_used") or 0),
+        "pad_used": int(ocr_res.get("pad_used") or 0),
+        "dpi_sc": dpi_sc,
+    }
+
+
+def _scan_full_watchlist_ocr(
+    win_live: WindowInfo,
+    wl_rel_x: int,
+    wl_rel_y: int,
+    wl_name: str,
+    sidecar: UiaOcrSidecar,
+    *,
+    scroll_x: int,
+    rc_top: int,
+    dpi_sc: float,
+    park_at_top: bool = False,
+    cancel_check=None,
+) -> dict:
+    """
+    Scrolls the calibrated TOS Watchlist to the top first, then sweeps down viewport-by-viewport
+    until the blank bottom row appears (or rows stabilize), collecting every symbol across multi-page
+    sorted lists (`Daily`). Optionally parks the scrollbar back at the top when done.
+    """
+    sc0 = _scan_watchlist_section_ocr(win_live, wl_rel_x, wl_rel_y, wl_name, sidecar)
+    if not sc0.get("ok"):
+        return {"ok": False, "reason": str(sc0.get("reason") or "Watchlist OCR scan failed")}
+
+    y_lo = int(sc0["y_rows_top"] + 14 * dpi_sc)
+    y_hi = int(sc0["y_floor"] - 22 * dpi_sc)
+    if y_hi < y_lo:
+        return {"ok": False, "reason": f"Watchlist '{wl_name}' band too narrow to scroll"}
+    scroll_y = max(y_lo, min(y_hi, int(rc_top + wl_rel_y)))
+
+    all_symbols: set[str] = set(sc0.get("symbols") or set())
+    all_tokens: set[str] = set(sc0.get("col0_tokens") or all_symbols)
+    all_rejected: list[str] = []
+    all_sym_hdr_ok = bool(sc0.get("sym_hdr_ok", True))
+
+    def _add_rej(items) -> None:
+        for r in items or ():
+            if r not in all_rejected:
+                all_rejected.append(r)
+
+    _add_rej(sc0.get("rejected_col0") or ())
+    base_y_hdr = float(sc0["y_hdr"])
+    base_y_floor = float(sc0["y_floor"])
+
+    def _bounds_drifted(sc_d: dict) -> bool:
+        return (
+            abs(float(sc_d["y_hdr"]) - base_y_hdr) > (4.0 * dpi_sc)
+            or abs(float(sc_d["y_floor"]) - base_y_floor) > (4.0 * dpi_sc)
+        )
+
+    def _row_sig(sc_dict: dict, head: bool = True) -> tuple[str, ...]:
+        rs = sc_dict.get("row_syms")
+        if rs:
+            return tuple(s for _, s in (rs[:3] if head else rs[-3:]))
+        return tuple(sorted(sc_dict.get("symbols") or ()))
+
+    cur_sc = sc0
+    prev_top_sig = _row_sig(cur_sc, head=True)
+    for _ in range(5):
+        if _is_morning_canceled(cancel_check):
+            return {"ok": False, "reason": "Canceled by Esc"}
+        scroll_wheel_at_point_safe(scroll_x, scroll_y, expected_hwnd=win_live.hwnd, ticks=18, restore_cursor=True)
+        time.sleep(0.085)
+        sc_up = _scan_watchlist_section_ocr(win_live, wl_rel_x, wl_rel_y, wl_name, sidecar)
+        if not sc_up.get("ok"):
+            return {"ok": False, "reason": str(sc_up.get("reason") or "Watchlist top OCR scan failed")}
+        if _bounds_drifted(sc_up):
+            return {"ok": False, "reason": "Watchlist bounds shifted during scroll"}
+        all_sym_hdr_ok = all_sym_hdr_ok and bool(sc_up.get("sym_hdr_ok", True))
+        all_symbols |= set(sc_up.get("symbols") or set())
+        all_tokens |= set(sc_up.get("col0_tokens") or sc_up.get("symbols") or set())
+        _add_rej(sc_up.get("rejected_col0") or ())
+        cur_sc = sc_up
+        top_sig = _row_sig(cur_sc, head=True)
+        if top_sig == prev_top_sig:
+            break
+        prev_top_sig = top_sig
+
+    scrolled_down_steps = 0
+    est_cap = max(
+        1,
+        int((float(cur_sc["y_floor"]) - float(cur_sc["y_rows_top"])) / max(12.0, float(cur_sc["row_pitch"]))),
+    )
+    while scrolled_down_steps < 8 and (
+        not cur_sc.get("has_blank_gap")
+        or (scrolled_down_steps == 0 and len(cur_sc.get("occupied_row_ys") or ()) >= max(3, est_cap - 2))
+    ):
+        if _is_morning_canceled(cancel_check):
+            return {"ok": False, "reason": "Canceled by Esc"}
+        prev_dn_top_sig = _row_sig(cur_sc, head=True)
+        prev_bot_sig = _row_sig(cur_sc, head=False)
+        prev_count = len(all_symbols)
+        scroll_wheel_at_point_safe(scroll_x, scroll_y, expected_hwnd=win_live.hwnd, ticks=-6, restore_cursor=True)
+        scrolled_down_steps += 1
+        time.sleep(0.085)
+        sc_dn = _scan_watchlist_section_ocr(win_live, wl_rel_x, wl_rel_y, wl_name, sidecar)
+        if not sc_dn.get("ok"):
+            return {"ok": False, "reason": str(sc_dn.get("reason") or "Watchlist page OCR scan failed")}
+        if _bounds_drifted(sc_dn):
+            return {"ok": False, "reason": "Watchlist bounds shifted during scroll"}
+        all_sym_hdr_ok = all_sym_hdr_ok and bool(sc_dn.get("sym_hdr_ok", True))
+        all_symbols |= set(sc_dn.get("symbols") or set())
+        all_tokens |= set(sc_dn.get("col0_tokens") or sc_dn.get("symbols") or set())
+        _add_rej(sc_dn.get("rejected_col0") or ())
+        cur_sc = sc_dn
+        dn_top_sig = _row_sig(cur_sc, head=True)
+        bot_sig = _row_sig(cur_sc, head=False)
+        if (dn_top_sig == prev_dn_top_sig and bot_sig == prev_bot_sig) or (
+            cur_sc.get("has_blank_gap") and bot_sig == prev_bot_sig and len(all_symbols) == prev_count
+        ):
+            break
+
+    if park_at_top and scrolled_down_steps > 0:
+        up_passes = max(1, (scrolled_down_steps + 2) // 3)
+        for _ in range(up_passes):
+            scroll_wheel_at_point_safe(scroll_x, scroll_y, expected_hwnd=win_live.hwnd, ticks=20, restore_cursor=True)
+            time.sleep(0.065)
+
+    return {
+        "ok": True,
+        "sym_hdr_ok": all_sym_hdr_ok,
+        "symbols": all_symbols,
+        "col0_tokens": all_tokens,
+        "rejected_col0": all_rejected,
+        "initial_scan": sc0,
+        "bottom_scan": cur_sc,
+        "scroll_y": scroll_y,
+        "scrolled_down_steps": scrolled_down_steps,
+    }
+
+
+def append_tickers_to_tos_watchlist(
+    tickers: list[str],
+    config: dict,
+    grid_tracker: TosGridCacheAndTracker,
+    sidecar: UiaOcrSidecar | None,
+    *,
+    all_windows: list[WindowInfo] | None = None,
+    on_ticker_synced=None,
+    cancel_check=None,
+) -> WatchlistSyncResult:
+    """
+    Appends pending tickers one-by-one into the bottom blank row of a calibrated TOS sidebar
+    Watchlist (`Daily`), relying on Thinkorswim's native duplicate ignoring rather than
+    multi-page OCR deduplication/post-verification. Verifies `Ctrl+Insert == ticker` BEFORE
+    pressing `Enter`, verifies clean post-`Enter` table-row commit via clipboard, persists
+    each ticker immediately via `on_ticker_synced`, and parks `Daily` back at the top if scrolled.
+    """
+    clean_list: list[str] = []
+    seen_in: set[str] = set()
+    for raw in tickers:
+        sym = parse_valid_ticker(raw)
+        if sym and sym not in seen_in:
+            seen_in.add(sym)
+            clean_list.append(sym)
+    if not clean_list:
+        return WatchlistSyncResult(True, [], [], [], "", "No pending tickers to sync ✓")
+
+    wl_rel_x = int(config.get("tos_watchlist_rel_x") or 0)
+    wl_rel_y = int(config.get("tos_watchlist_rel_y") or 0)
+    if wl_rel_x <= 0 or wl_rel_y <= 0:
+        write_clipboard_unicode(", ".join(clean_list), exclude_from_history=True)
+        return WatchlistSyncResult(False, [], [], list(clean_list), "", "Pick Daily Watchlist in ⚙ first! (copied to clipboard)")
+    if sidecar is None:
+        write_clipboard_unicode(", ".join(clean_list), exclude_from_history=True)
+        return WatchlistSyncResult(False, [], [], list(clean_list), "", "OCR sidecar unavailable (copied to clipboard)")
+
+    wl_name = str(config.get("tos_watchlist_name") or "Daily").strip() or "Daily"
+    wins = all_windows if all_windows is not None else enum_visible_top_windows()
+    saved_t = str(config.get("tos_watchlist_window_title") or config.get("tos_window_title") or "Main@thinkorswim").strip()
+    saved_r = config.get("tos_watchlist_window_rect") or config.get("tos_window_rect")
+    win, err = find_target_window("tos", saved_t, saved_r, label=f"Watchlist ({wl_name})", all_windows=wins)
+    if win is None:
+        write_clipboard_unicode(", ".join(clean_list), exclude_from_history=True)
+        return WatchlistSyncResult(False, [], [], list(clean_list), "", f"{err} (copied to clipboard)")
+
+    dpi_sc = max(1.0, float(get_window_dpi(win.hwnd) or win.dpi or 96) / 96.0)
+    if wl_rel_x >= int(420 * dpi_sc):
+        write_clipboard_unicode(", ".join(clean_list), exclude_from_history=True)
+        return WatchlistSyncResult(
+            False, [], [], list(clean_list), "",
+            "Watchlist X must stay in left sidebar (<420px) — re-pick in ⚙!",
+        )
+
+    if has_modal_or_popup(win.hwnd, "tos"):
+        write_clipboard_unicode(", ".join(clean_list), exclude_from_history=True)
+        return WatchlistSyncResult(False, [], [], list(clean_list), "", "Close open TOS dialog first!")
+
+    if not focus_window_no_alt(win.hwnd, max_attempts=12) or not wait_for_stable_foreground(
+        win.hwnd, settle_ms=110, max_total_ms=650
+    ):
+        write_clipboard_unicode(", ".join(clean_list), exclude_from_history=True)
+        return WatchlistSyncResult(False, [], [], list(clean_list), "", "Could not focus Main TOS for Watchlist!")
+
+    if has_modal_or_popup(win.hwnd, "tos"):
+        write_clipboard_unicode(", ".join(clean_list), exclude_from_history=True)
+        return WatchlistSyncResult(False, [], [], list(clean_list), "", "TOS dialog appeared — aborted")
+
+    saved_z = config.get("tos_watchlist_window_maximized", config.get("tos_window_maximized"))
+    saved_d = int(config.get("tos_watchlist_window_dpi") or config.get("tos_window_dpi") or 0)
+    rc, geo_err = _check_calibrated_window_geometry(win.hwnd, f"Watchlist ({wl_name})", saved_z, saved_d, saved_r, size_tol=6)
+    if rc is None:
+        write_clipboard_unicode(", ".join(clean_list), exclude_from_history=True)
+        return WatchlistSyncResult(False, [], [], list(clean_list), "", geo_err)
+
+    win_live = WindowInfo(
+        win.hwnd, win.pid, win.exe_name, win.exe_path, win.class_name,
+        get_window_text(win.hwnd), (int(rc.left), int(rc.top), int(rc.right - rc.left), int(rc.bottom - rc.top)),
+        get_window_dpi(win.hwnd), False, bool(user32.IsZoomed(win.hwnd)), win.is_elevated, win.has_owner,
+    )
+    scroll_x = int(rc.left + wl_rel_x)
+    scroll_y = int(rc.top + wl_rel_y)
+    did_scroll_down = False
+    total_down_steps = 0
+
+    saved_ok, saved_txt, _, saved_is_txt = read_clipboard_unicode(max_bytes=16384)
+
+    def _ensure_bottom_blank_scan(cur_scan: dict | None = None) -> tuple[dict | None, str]:
+        nonlocal did_scroll_down, total_down_steps, scroll_y
+        if cur_scan is None:
+            cur_scan = _scan_watchlist_section_ocr(win_live, wl_rel_x, wl_rel_y, wl_name, sidecar)
+        if not isinstance(cur_scan, dict) or not cur_scan.get("ok"):
+            return None, str(cur_scan.get("reason") or "Watchlist OCR scan failed") if isinstance(cur_scan, dict) else "Watchlist OCR scan failed"
+        y_lo = int(cur_scan["y_rows_top"] + 14 * dpi_sc)
+        y_hi = int(cur_scan["y_floor"] - 22 * dpi_sc)
+        if y_hi < y_lo:
+            return None, f"Watchlist '{wl_name}' band too narrow to scroll"
+        scroll_y = max(y_lo, min(y_hi, int(rc.top + wl_rel_y)))
+        base_hdr = float(cur_scan["y_hdr"])
+        base_flr = float(cur_scan["y_floor"])
+        stall_steps = 0
+        for _ in range(10):
+            if cur_scan.get("has_blank_gap"):
+                break
+            if _is_morning_canceled(cancel_check):
+                return None, "Canceled by Esc"
+            prev_rows = cur_scan.get("row_syms") or []
+            prev_sig = (tuple(s for _, s in prev_rows[:3]), tuple(s for _, s in prev_rows[-3:]))
+            scroll_wheel_at_point_safe(scroll_x, scroll_y, expected_hwnd=win_live.hwnd, ticks=-8, restore_cursor=True)
+            did_scroll_down = True
+            total_down_steps += 1
+            time.sleep(0.090)
+            nxt_sc = _scan_watchlist_section_ocr(win_live, wl_rel_x, wl_rel_y, wl_name, sidecar)
+            if not isinstance(nxt_sc, dict) or not nxt_sc.get("ok"):
+                return None, str(nxt_sc.get("reason") or "Watchlist OCR rescan failed") if isinstance(nxt_sc, dict) else "Watchlist OCR rescan failed"
+            if (
+                abs(float(nxt_sc["y_hdr"]) - base_hdr) > (4.0 * dpi_sc)
+                or abs(float(nxt_sc["y_floor"]) - base_flr) > (4.0 * dpi_sc)
+            ):
+                return None, "Watchlist bounds shifted during scroll"
+            nxt_rows = nxt_sc.get("row_syms") or []
+            nxt_sig = (tuple(s for _, s in nxt_rows[:3]), tuple(s for _, s in nxt_rows[-3:]))
+            record_trace(
+                f"WATCHLIST_SCROLL dir=down step={total_down_steps} blank={nxt_sc.get('has_blank_gap')} "
+                f"y_blank={nxt_sc.get('y_blank')} tail={list(nxt_sig[1])}"
+            )
+            cur_scan = nxt_sc
+            if nxt_sig == prev_sig and nxt_sig != ((), ()):
+                stall_steps += 1
+                if stall_steps >= 2 and not cur_scan.get("has_blank_gap"):
+                    return None, f"Scroll stalled or '{wl_name}' has no visible blank bottom row"
+            else:
+                stall_steps = 0
+        if not cur_scan.get("has_blank_gap"):
+            return None, f"'{wl_name}' has no visible blank bottom row"
+        return cur_scan, ""
+
+    def _send_guarded_escape(p_ctx) -> None:
+        if int(user32.GetForegroundWindow() or 0) == win_live.hwnd:
+            with HardwareInputGuard():
+                if int(user32.GetForegroundWindow() or 0) == win_live.hwnd:
+                    send_vk_tap_atomic(VK_ESCAPE, expected_hwnd=win_live.hwnd, label="Escape", allow_popup_ctx=p_ctx)
+
+    # 1. Locate Daily Watchlist bounds & scroll down only if the blank bottom row isn't visible yet
+    scan, abort_reason = _ensure_bottom_blank_scan(None)
+    if scan is None:
+        write_clipboard_unicode(", ".join(clean_list), exclude_from_history=True)
+        record_trace(f"WATCHLIST_SYNC ABORT synced=[] unverified=[] rem={clean_list} reason={abort_reason!r}", level="WARN")
+        return WatchlistSyncResult(
+            False, [], [], list(clean_list), "",
+            f"Watchlist stopped (0/{len(clean_list)} synced, {len(clean_list)} copied): {abort_reason}",
+        )
+
+    record_trace(
+        f"WATCHLIST_ANCHOR list={wl_name!r} targets={clean_list} hdr_ok={scan.get('sym_hdr_ok', True)} "
+        f"bx={scan.get('bx', -1)} scale={scan.get('scale_used', -1)} pad={scan.get('pad_used', -1)} "
+        f"y_blank={scan.get('y_blank')} pitch={float(scan.get('row_pitch') or 19.0):.1f} pages_dn={total_down_steps}"
+    )
+
+    synced: list[str] = []
+    unverified_syms: list[str] = []
+    remaining: list[str] = list(clean_list)
+    last_red1 = ""
+    prefer_dbl: bool | None = None
+    last_committed_y = 0
+    last_commit_hdr_y = 0.0
+    last_commit_flr_y = 0.0
+    consecutive_empty_posts = 0
+
+    for idx, sym in enumerate(clean_list):
+        remaining = clean_list[idx:]
+        if _is_morning_canceled(cancel_check):
+            abort_reason = "Canceled by Esc"
+            break
+
+        if idx > 0:
+            prev_pitch = max(14, int(round(scan["row_pitch"])))
+            prev_max_y = int(scan["y_floor"] - 10 * dpi_sc)
+            if last_committed_y > 0 and (last_committed_y + prev_pitch) > prev_max_y:
+                scroll_wheel_at_point_safe(scroll_x, scroll_y, expected_hwnd=win_live.hwnd, ticks=-8, restore_cursor=True)
+                did_scroll_down = True
+                total_down_steps += 1
+                last_committed_y = 0
+                time.sleep(0.090)
+                record_trace(f"WATCHLIST_SCROLL dir=down_pre step={total_down_steps} sym={sym}")
+                scan, s_err = _ensure_bottom_blank_scan(None)
+            else:
+                raw_sc = _scan_watchlist_section_ocr(win_live, wl_rel_x, wl_rel_y, wl_name, sidecar)
+                if not isinstance(raw_sc, dict) or not raw_sc.get("ok"):
+                    abort_reason = str(raw_sc.get("reason") or "Watchlist OCR rescan failed") if isinstance(raw_sc, dict) else "Watchlist OCR rescan failed"
+                    break
+                if not raw_sc.get("has_blank_gap"):
+                    last_committed_y = 0
+                    scan, s_err = _ensure_bottom_blank_scan(raw_sc)
+                else:
+                    scan = raw_sc
+                    s_err = ""
+            if scan is None:
+                abort_reason = s_err
+                break
+
+        y_blank_ocr = int(scan["y_blank"])
+        pitch_px = max(14, int(round(scan["row_pitch"])))
+        use_floor = bool(
+            last_committed_y > 0
+            and abs(float(scan["y_hdr"]) - last_commit_hdr_y) <= (3.5 * dpi_sc)
+            and abs(float(scan["y_floor"]) - last_commit_flr_y) <= (3.5 * dpi_sc)
+            and (last_committed_y - y_blank_ocr) <= (1.25 * float(scan["row_pitch"]))
+        )
+        target_y = max(y_blank_ocr, last_committed_y) if use_floor else y_blank_ocr
+        scan_rows = scan.get("row_syms") or []
+        prev_bottom_sym = str(scan_rows[-1][1]).strip().upper() if scan_rows else ""
+        sym_click_x = int(scan.get("sym_click_x") or (rc.left + int(34 * dpi_sc)))
+
+        rb_ok = False
+        rb_seen = ""
+        last_pre_raw = ""
+        last_popup_ctx = None
+        used_dbl_commit = False
+        scrolled_mid_sym = False
+        probed_up_once = False
+
+        for _rstep in range(5):
+            if _is_morning_canceled(cancel_check):
+                abort_reason = "Canceled by Esc"
+                break
+
+            max_y_floor = int(scan["y_floor"] - 10 * dpi_sc)
+            min_y_rows = int(scan["y_rows_top"] + 4 * dpi_sc)
+            if target_y > max_y_floor:
+                if not scrolled_mid_sym:
+                    scroll_wheel_at_point_safe(scroll_x, scroll_y, expected_hwnd=win_live.hwnd, ticks=-8, restore_cursor=True)
+                    did_scroll_down = True
+                    total_down_steps += 1
+                    scrolled_mid_sym = True
+                    last_committed_y = 0
+                    time.sleep(0.090)
+                    record_trace(f"WATCHLIST_SCROLL dir=down_mid step={total_down_steps} sym={sym}")
+                    scan, s_err = _ensure_bottom_blank_scan(None)
+                    if scan is None:
+                        abort_reason = s_err
+                        break
+                    sym_click_x = int(scan.get("sym_click_x") or (rc.left + int(34 * dpi_sc)))
+                    pitch_px = max(14, int(round(scan["row_pitch"])))
+                    target_y = int(scan["y_blank"])
+                    continue
+                abort_reason = f"'{wl_name}' has no blank row below occupied cells"
+                break
+
+            hit = user32.WindowFromPoint(wintypes.POINT(sym_click_x, target_y))
+            if (user32.GetAncestor(hit, GA_ROOT) if hit else 0) != win_live.hwnd:
+                abort_reason = "Watchlist blank row covered by another window"
+                break
+
+            attempts = [prefer_dbl, not prefer_dbl] if prefer_dbl is not None else [False, True]
+            occupied_cell = False
+            tabbed_count = 0
+            attempt_traces: list[tuple] = []
+
+            for is_dbl in attempts:
+                for _paste_try in range(2):
+                    pre_hwnds = set(snapshot_process_popups(win_live.hwnd, win_live.pid).keys())
+                    popup_ctx = (win_live.pid, pre_hwnds, sym_click_x, target_y)
+                    last_popup_ctx = popup_ctx
+
+                    _, seq_pre = write_clipboard_unicode("", exclude_from_history=True)
+                    with HardwareInputGuard():
+                        if is_dbl:
+                            double_click_screen_point_safe(sym_click_x, target_y, expected_hwnd=win_live.hwnd, restore_cursor=True)
+                        else:
+                            click_screen_point_safe(sym_click_x, target_y, expected_hwnd=win_live.hwnd, restore_cursor=True)
+                        time.sleep(0.095 if is_dbl else 0.085)
+                        send_vk_tap_atomic(VK_HOME, extended=True, expected_hwnd=win_live.hwnd, label="Home", allow_popup_ctx=popup_ctx)
+                        time.sleep(0.015)
+                        send_vk_chord_atomic(VK_SHIFT, VK_END, key_extended=True, expected_hwnd=win_live.hwnd, label="Shift+End", allow_popup_ctx=popup_ctx)
+                        time.sleep(0.015)
+                        send_vk_chord_atomic(VK_CONTROL, VK_INSERT, key_extended=True, expected_hwnd=win_live.hwnd, label="Ctrl+Insert", allow_popup_ctx=popup_ctx)
+
+                    t_cp0 = time.perf_counter()
+                    c_pre, raw_pre, _, _ = _read_clipboard_after_seq_change(seq_pre, timeout=0.15, max_bytes=256)
+                    cp_ms = int((time.perf_counter() - t_cp0) * 1000)
+                    last_pre_raw = raw_pre or ""
+                    attempt_traces.append((bool(is_dbl), last_pre_raw[:18], cp_ms))
+                    if c_pre and raw_pre:
+                        if ("\t" in raw_pre) or ("\n" in raw_pre) or ("\r" in raw_pre):
+                            # Tabbed JTable copy means no inline cell editor opened; omit Escape.
+                            tabbed_count += 1
+                            time.sleep(0.025)
+                            break
+                        if raw_pre.strip():
+                            _send_guarded_escape(popup_ctx)
+                            time.sleep(0.035)
+                            occupied_cell = True
+                            break
+
+                    if _is_morning_canceled(cancel_check):
+                        _send_guarded_escape(popup_ctx)
+                        abort_reason = "Canceled by Esc"
+                        break
+
+                    write_clipboard_unicode(sym, exclude_from_history=True)
+                    with HardwareInputGuard():
+                        if _is_morning_canceled(cancel_check):
+                            if int(user32.GetForegroundWindow() or 0) == win_live.hwnd:
+                                send_vk_tap_atomic(VK_ESCAPE, expected_hwnd=win_live.hwnd, label="Escape", allow_popup_ctx=popup_ctx)
+                            abort_reason = "Canceled by Esc"
+                        else:
+                            send_vk_tap_atomic(VK_END, extended=True, expected_hwnd=win_live.hwnd, label="End", allow_popup_ctx=popup_ctx)
+                            time.sleep(0.015)
+                            send_vk_chord_atomic(VK_SHIFT, VK_INSERT, key_extended=True, expected_hwnd=win_live.hwnd, label="Shift+Insert", allow_popup_ctx=popup_ctx)
+                    if abort_reason:
+                        break
+                    time.sleep(0.045)
+
+                    _, seq0 = write_clipboard_unicode("", exclude_from_history=True)
+                    with HardwareInputGuard():
+                        send_vk_tap_atomic(VK_HOME, extended=True, expected_hwnd=win_live.hwnd, label="Home", allow_popup_ctx=popup_ctx)
+                        time.sleep(0.015)
+                        send_vk_chord_atomic(VK_SHIFT, VK_END, key_extended=True, expected_hwnd=win_live.hwnd, label="Shift+End", allow_popup_ctx=popup_ctx)
+                        time.sleep(0.015)
+                        send_vk_chord_atomic(VK_CONTROL, VK_INSERT, key_extended=True, expected_hwnd=win_live.hwnd, label="Ctrl+Insert", allow_popup_ctx=popup_ctx)
+
+                    c_ok, raw_rb, _, _ = _read_clipboard_after_seq_change(seq0, timeout=0.24, max_bytes=256)
+                    rb_seen = raw_rb.strip().upper() if (c_ok and raw_rb and ("\t" not in raw_rb) and ("\n" not in raw_rb)) else ""
+                    if rb_seen == sym:
+                        prefer_dbl = is_dbl
+                        used_dbl_commit = bool(is_dbl)
+                        rb_ok = True
+                        break
+
+                    _send_guarded_escape(popup_ctx)
+                    time.sleep(0.035)
+                    if rb_seen and sym in rb_seen and len(rb_seen) > len(sym):
+                        occupied_cell = True
+                        break
+                    if _paste_try == 0 and rb_seen:
+                        continue
+                    break
+
+                if rb_ok or occupied_cell or abort_reason:
+                    break
+
+            if rb_ok or abort_reason:
+                break
+            if occupied_cell:
+                record_trace(
+                    f"WATCHLIST_OCCUPIED_STEP sym={sym} x={sym_click_x} y={target_y} tries={attempt_traces} rb={rb_seen[:24]!r}",
+                    level="WARN",
+                )
+                target_y += pitch_px
+                continue
+            if tabbed_count == len(attempts) and tabbed_count > 0:
+                # Both clicks returned tabbed JTable row -> dead space below gray blank row; do not step downward.
+                last_committed_y = 0
+                re_sc = _scan_watchlist_section_ocr(win_live, wl_rel_x, wl_rel_y, wl_name, sidecar)
+                record_trace(
+                    f"WATCHLIST_VOID_RECENTER sym={sym} y={target_y} tries={attempt_traces} "
+                    f"new_yb={re_sc.get('y_blank') if isinstance(re_sc, dict) else None}",
+                    level="WARN",
+                )
+                if (
+                    isinstance(re_sc, dict)
+                    and re_sc.get("ok")
+                    and abs(int(re_sc["y_blank"]) - target_y) >= max(6, int(0.45 * pitch_px))
+                ):
+                    scan = re_sc
+                    pitch_px = max(14, int(round(scan["row_pitch"])))
+                    sym_click_x = int(scan.get("sym_click_x") or (rc.left + int(34 * dpi_sc)))
+                    target_y = int(re_sc["y_blank"])
+                    continue
+                if not probed_up_once and (target_y - pitch_px) >= min_y_rows:
+                    probed_up_once = True
+                    target_y -= pitch_px
+                    continue
+            break
+
+        if not rb_ok:
+            if not abort_reason:
+                abort_reason = f"Watchlist cell editor didn't open for {sym} (read {rb_seen[:12]!r})"
+            record_trace(
+                f"WATCHLIST_CELL_DIAG sym={sym} click=({sym_click_x},{target_y}) scroll_x={scroll_x} "
+                f"y_hdr={scan['y_hdr']:.1f} y_last={scan['y_last_sym']:.1f} y_floor={scan['y_floor']:.1f} "
+                f"pitch={scan['row_pitch']:.1f} pre={last_pre_raw[:24]!r} rb={rb_seen[:24]!r}",
+                level="WARN",
+            )
+            break
+
+        pre_ent_ps, pre_ent_desc, _ = inspect_new_process_popups(
+            win_live.hwnd, win_live.pid, last_popup_ctx[1] if last_popup_ctx else set(), sym_click_x, target_y,
+        )
+        if pre_ent_ps == "blocking":
+            _send_guarded_escape(last_popup_ctx)
+            abort_reason = f"TOS dialog blocked Enter for {sym} ({pre_ent_desc})"
+            break
+
+        # Red-1 link protection + final Esc check immediately before Enter inside HardwareInputGuard
+        with HardwareInputGuard():
+            if _is_morning_canceled(cancel_check):
+                if int(user32.GetForegroundWindow() or 0) == win_live.hwnd:
+                    send_vk_tap_atomic(VK_ESCAPE, expected_hwnd=win_live.hwnd, label="Escape", allow_popup_ctx=last_popup_ctx)
+                abort_reason = "Canceled by Esc"
+            else:
+                grid_tracker.record_own_push(sym)
+                if prev_bottom_sym:
+                    grid_tracker.record_own_push(prev_bottom_sym)
+                send_vk_tap_atomic(VK_END, extended=True, expected_hwnd=win_live.hwnd, label="End", allow_popup_ctx=last_popup_ctx)
+                time.sleep(0.018)
+                send_vk_tap_atomic(VK_RETURN, extended=False, expected_hwnd=win_live.hwnd, label="Enter", allow_popup_ctx=last_popup_ctx)
+        if abort_reason:
+            break
+        n_enters = 1
+        time.sleep(0.220)
+
+        def _probe_post_enter_clip() -> str:
+            _, seq_p = write_clipboard_unicode("", exclude_from_history=True)
+            with HardwareInputGuard():
+                send_vk_tap_atomic(VK_HOME, extended=True, expected_hwnd=win_live.hwnd, label="Home", allow_popup_ctx=last_popup_ctx)
+                time.sleep(0.015)
+                send_vk_chord_atomic(VK_SHIFT, VK_END, key_extended=True, expected_hwnd=win_live.hwnd, label="Shift+End", allow_popup_ctx=last_popup_ctx)
+                time.sleep(0.015)
+                send_vk_chord_atomic(VK_CONTROL, VK_INSERT, key_extended=True, expected_hwnd=win_live.hwnd, label="Ctrl+Insert", allow_popup_ctx=last_popup_ctx)
+            cp_ok, cp_raw, _, _ = _read_clipboard_after_seq_change(seq_p, timeout=0.20, max_bytes=256)
+            return cp_raw if (cp_ok and cp_raw is not None) else ""
+
+        raw_post = _probe_post_enter_clip()
+        has_multi_cols = scan.get("mark_hdr_left") is not None
+        editor_still_open = bool(
+            raw_post
+            and ("\t" not in raw_post)
+            and ("\n" not in raw_post)
+            and ("\r" not in raw_post)
+            and raw_post.strip().upper() == sym
+        )
+        if editor_still_open:
+            need_second_enter = has_multi_cols
+            if not need_second_enter:
+                sc_mid = _scan_watchlist_section_ocr(win_live, wl_rel_x, wl_rel_y, wl_name, sidecar)
+                need_second_enter = not bool(sc_mid.get("ok") and sym in (sc_mid.get("symbols") or set()))
+            if need_second_enter:
+                with HardwareInputGuard():
+                    if _is_morning_canceled(cancel_check):
+                        if int(user32.GetForegroundWindow() or 0) == win_live.hwnd:
+                            send_vk_tap_atomic(VK_ESCAPE, expected_hwnd=win_live.hwnd, label="Escape", allow_popup_ctx=last_popup_ctx)
+                        abort_reason = "Canceled by Esc"
+                    else:
+                        grid_tracker.record_own_push(sym)
+                        send_vk_tap_atomic(VK_RETURN, extended=False, expected_hwnd=win_live.hwnd, label="Enter", allow_popup_ctx=last_popup_ctx)
+                if abort_reason:
+                    break
+                n_enters = 2
+                time.sleep(0.240)
+                raw_post = _probe_post_enter_clip()
+                editor_still_open = bool(
+                    has_multi_cols
+                    and raw_post
+                    and ("\t" not in raw_post)
+                    and ("\n" not in raw_post)
+                    and ("\r" not in raw_post)
+                    and raw_post.strip().upper() == sym
+                )
+
+        if editor_still_open:
+            _send_guarded_escape(last_popup_ctx)
+            abort_reason = f"Watchlist cell did not commit for {sym} (editor stayed open)"
+            record_trace(
+                f"WATCHLIST_COMMIT_FAIL sym={sym} enters={n_enters} pre_popup={pre_ent_ps} post_clip={raw_post[:28]!r}",
+                level="WARN",
+            )
+            break
+
+        if has_modal_or_popup(win_live.hwnd, "tos"):
+            abort_reason = f"TOS dialog opened after {sym}"
+            break
+
+        post_ent_ps, post_ent_desc, _ = inspect_new_process_popups(
+            win_live.hwnd, win_live.pid, last_popup_ctx[1] if last_popup_ctx else set(), sym_click_x, target_y,
+        )
+        if post_ent_ps != "none" and not raw_post:
+            abort_reason = f"Watchlist popup stayed open for {sym} ({post_ent_desc})"
+            record_trace(
+                f"WATCHLIST_COMMIT_FAIL sym={sym} enters={n_enters} post_popup={post_ent_ps}:{post_ent_desc}",
+                level="WARN",
+            )
+            break
+
+        if has_multi_cols and ("\t" not in raw_post):
+            time.sleep(0.120)
+            raw_post = _probe_post_enter_clip()
+
+        commit_verified = ("\t" in raw_post) if has_multi_cols else (not editor_still_open and bool(raw_post or post_ent_ps == "none"))
+        if not commit_verified and idx == 0 and not (scan.get("occupied_row_ys") or []):
+            sc_chk = _scan_watchlist_section_ocr(win_live, wl_rel_x, wl_rel_y, wl_name, sidecar)
+            if isinstance(sc_chk, dict) and sc_chk.get("ok") and (
+                (sym in (sc_chk.get("symbols") or set())) or len(sc_chk.get("occupied_row_ys") or []) >= 1
+            ):
+                commit_verified = True
+
+        has_tab_post = "\t" in raw_post
+        post_row_sym = parse_tos_ticker(raw_post.split("\t", 1)[0].strip()) if has_tab_post else ""
+        if not commit_verified:
+            unverified_syms.append(sym)
+            consecutive_empty_posts += 1
+            record_trace(
+                f"WATCHLIST_COMMIT sym={sym} dbl={used_dbl_commit} y={target_y} enters={n_enters} "
+                f"tab={has_tab_post} verified=False post_clip={raw_post[:28]!r}",
+                level="WARN",
+            )
+            remaining = clean_list[idx + 1 :]
+            if consecutive_empty_posts >= 2 or int(user32.GetForegroundWindow() or 0) != win_live.hwnd:
+                abort_reason = f"unverified in '{wl_name}': {', '.join(unverified_syms)}"
+                break
+            continue
+
+        consecutive_empty_posts = 0
+        last_committed_y = int(target_y)
+        last_commit_hdr_y = float(scan["y_hdr"])
+        last_commit_flr_y = float(scan["y_floor"])
+        last_red1 = post_row_sym or sym
+        if last_red1:
+            grid_tracker.record_own_push(last_red1)
+        synced.append(sym)
+        if callable(on_ticker_synced):
+            on_ticker_synced(sym)
+        remaining = clean_list[idx + 1 :]
+        record_trace(
+            f"WATCHLIST_COMMIT sym={sym} dbl={used_dbl_commit} y={target_y} enters={n_enters} "
+            f"pre_popup={pre_ent_ps} tab={has_tab_post} verified=True post_clip={raw_post[:28]!r}"
+        )
+
+    # 2. Park Daily cleanly back at the top if we scrolled down
+    if did_scroll_down and int(user32.GetForegroundWindow() or 0) == win_live.hwnd:
+        up_passes = max(2, (total_down_steps + 1) // 2)
+        for _ in range(up_passes):
+            scroll_wheel_at_point_safe(scroll_x, scroll_y, expected_hwnd=win_live.hwnd, ticks=20, restore_cursor=True)
+            time.sleep(0.065)
+
+    if unverified_syms:
+        remaining = unverified_syms + [s for s in remaining if s not in unverified_syms]
+        if not abort_reason:
+            abort_reason = f"unverified in '{wl_name}': {', '.join(unverified_syms)}"
+
+    if remaining or abort_reason:
+        rem_out = remaining if remaining else unverified_syms
+        if rem_out:
+            write_clipboard_unicode(", ".join(rem_out), exclude_from_history=True)
+        msg = f"Watchlist stopped ({len(synced)}/{len(clean_list)} synced, {len(rem_out)} copied): {abort_reason}"
+        record_trace(
+            f"WATCHLIST_SYNC ABORT synced={synced} unverified={unverified_syms} rem={rem_out} reason={abort_reason!r}",
+            level="WARN",
+        )
+        return WatchlistSyncResult(False, synced, [], rem_out, last_red1, msg)
+
+    if saved_ok and saved_is_txt and saved_txt is not None:
+        try:
+            write_clipboard_unicode(saved_txt, exclude_from_history=True)
+        except Exception:
+            pass
+    r1_note = f" (Main TOS Red 1: {last_red1})" if last_red1 else ""
+    msg = f"Watchlist {wl_name}: {len(synced)} synced{r1_note} ✓"
+    record_trace(f"WATCHLIST_SYNC OK list={wl_name!r} synced={synced} red1={last_red1 or '-'}")
+    return WatchlistSyncResult(True, synced, [], [], last_red1, msg)
 
 
 # ==============================================================================
@@ -4943,6 +7044,7 @@ def build_ai_diagnostics_report(
     pending_action: str = "",
     events_log_path: str = "",
     crash_log_path: str = "",
+    thumb_pending: list[str] | None = None,
 ) -> str:
     """
     Builds a scrubbed markdown diagnostics snapshot. Strictly read-only: NEVER spawns
@@ -4960,6 +7062,12 @@ def build_ai_diagnostics_report(
     lines.append(f"- Promote to Main Mode: {config.get('promote_tos_mode', 'main_only')}")
     lines.append(f"- Clipboard Policy: {config.get('clipboard_after_deep_dive', 'keep_ticker')}")
     lines.append(f"- Bookmap Subscribed Tabs Cache: {bm_subscribed_tabs}")
+    th_cal = bool(int(config.get("tos_thumb_box_dx") or 0) > 0)
+    wl_cal = bool(int(config.get("tos_watchlist_rel_x") or 0) > 0 and int(config.get("tos_watchlist_rel_y") or 0) > 0)
+    tp = list(thumb_pending or [])
+    lines.append(
+        f"- Thumbnail Ledger Pending ({len(tp)}): {tp} | Calibrated: Thumb#1={th_cal}, Watchlist({config.get('tos_watchlist_name', 'Daily')})={wl_cal}"
+    )
     if sidecar is not None:
         lines.append(
             f"- Sidecar Active: running={sidecar.is_running()} | UIA={sidecar.uia_ready} | OCR={sidecar.ocr_ready} (lang={sidecar.ocr_lang!r}) | restarts={sidecar.restart_count}"
